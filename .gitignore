@@ -3,7 +3,17 @@ node_modules/
 dist/
 build/
 .env
+.env.*
 .DS_Store
+
+# Logs
+*.log
+
+# Runtime artifacts, sessions, uploads & screenshots
+TestCaseGenerator/backend/public/screenshots/
+TestCaseGenerator/backend/uploads/
+TestCaseGenerator/backend/data/playwright_session.json
+TestCaseGenerator/backend/data/secrets.json
 
 # IDE
 .vscode/

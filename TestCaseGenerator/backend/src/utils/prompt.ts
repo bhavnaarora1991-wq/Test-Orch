@@ -35,6 +35,39 @@ Valid values:
 Generate the JSON array based ONLY on the requirements above now:`;
 }
 
+export function buildStrictGroundedPrompt(requirement: string, storyCategory?: string): string {
+  const categoryInstruction = storyCategory
+    ? `- Set "category" to EXACTLY "${storyCategory}" for every test case.`
+    : `- category: Use the most relevant coverage area (e.g., "Positive", "Negative", "Edge Case", "UI/UX", "Validation").`;
+
+  return `ROLE: You are a Principal QA Engineer focused on strict requirements traceability with ZERO hallucination.
+
+TASK: Read the work item / user story details below (Title, Description, Acceptance Criteria, and Comments) and generate ONLY the test cases that are directly supported by what is explicitly written.
+
+STRICT ANTI-HALLUCINATION RULES (MANDATORY):
+1. Do NOT invent features, UI screens, buttons, fields, API endpoints, user roles, permissions, security checks, or error codes that are NOT mentioned in the provided details.
+2. Do NOT pad test cases to hit an arbitrary number. Generate as many test cases as genuinely needed to cover the stated requirements and acceptance criteria (for a small story, 3-6 focused test cases is ideal; for a larger story, 6-14).
+3. Every single test step and expected result MUST come strictly from the provided Title, Description, Acceptance Criteria, or Comments.
+4. Only include Negative, Boundary, Security, or Auth test cases if validation rules, limits, permissions, or error behaviors are explicitly mentioned or directly implied by a stated field/constraint.
+5. Do NOT fabricate specific error message text or HTTP codes unless they are written in the story.
+6. If any requirement detail is ambiguous or missing, explicitly note "(Needs clarification)" rather than guessing.
+7. If Description and Acceptance Criteria differ, prioritize Acceptance Criteria and Comments (latest clarifications).
+
+STORY / PBI DETAILS:
+${requirement}
+
+EXACT FORMAT (follow precisely):
+Output ONLY a raw JSON array — no markdown fences, no explanation, no extra text.
+[{"id":"TC-001","summary":"...","preconditions":"...","testSteps":"1. Step\\n2. Step","expectedResult":"...","testType":"Functional","priority":"High","category":"${storyCategory || 'Functional'}"}]
+
+Valid values:
+- testType: "Functional" | "Non-Functional"
+- priority: "High" | "Medium" | "Low"
+${categoryInstruction}
+
+Generate the strictly grounded JSON array now:`;
+}
+
 export function buildEnhancedPlanPrompt(requirement: string): string {
   return `You are a senior QA engineer.
 

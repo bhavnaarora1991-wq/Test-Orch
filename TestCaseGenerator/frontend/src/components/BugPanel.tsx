@@ -8,6 +8,8 @@ interface Props {
   projectKey: string;
   onJiraUrlChange: (url: string) => void;
   onProjectKeyChange: (key: string) => void;
+  jiraUsername?: string;
+  jiraToken?: string;
   adoOrgUrl?: string;
   adoProject?: string;
   adoPat?: string;
@@ -19,6 +21,8 @@ export default function BugPanel({
   projectKey,
   onJiraUrlChange,
   onProjectKeyChange,
+  jiraUsername = '',
+  jiraToken = '',
   adoOrgUrl = '',
   adoProject = '',
   adoPat = ''
@@ -42,7 +46,7 @@ export default function BugPanel({
             project: adoProject,
             pat: adoPat,
             summary: `BUG: ${tc.summary}`,
-            description: `Failed Test Case: ${tc.id}\nPre-conditions: ${tc.preconditions}\nSteps to Reproduce:\n${tc.testSteps}\n\nExpected Result: ${tc.expectedResult}\nActual Result: (Failed in execution tool)`,
+            description: `Failed Test Case: ${tc.id}\nPre-conditions: ${tc.preconditions}\nSteps to Reproduce:\n${tc.testSteps}\n\nExpected Result: ${tc.expectedResult}\nActual Result: ${tc.actualResult || '(Failed in execution tool)'}`,
             priority: tc.priority === 'High' ? 'Highest' : tc.priority === 'Low' ? 'Low' : 'Medium'
           }),
         });
@@ -63,17 +67,21 @@ export default function BugPanel({
           body: JSON.stringify({
             projectKey: projectKey,
             summary: `BUG: ${tc.summary}`,
-            description: `*Failed Test Case:* ${tc.id}\n*Pre-conditions:* ${tc.preconditions}\n*Steps to Reproduce:*\n${tc.testSteps}\n\n*Expected Result:* ${tc.expectedResult}\n*Actual Result:* (Failing in execution tool)`,
-            priority: tc.priority === 'High' ? 'Highest' : tc.priority === 'Low' ? 'Low' : 'Medium'
+            description: `*Failed Test Case:* ${tc.id}\n*Pre-conditions:* ${tc.preconditions}\n*Steps to Reproduce:*\n${tc.testSteps}\n\n*Expected Result:* ${tc.expectedResult}\n*Actual Result:* ${tc.actualResult || '(Failing in execution tool)'}`,
+            priority: tc.priority === 'High' ? 'Highest' : tc.priority === 'Low' ? 'Low' : 'Medium',
+            url: jiraUrl,
+            username: jiraUsername,
+            token: jiraToken
           }),
         });
 
-        if (res.ok) {
+        const data = await res.json();
+        if (res.ok && data.success) {
           setReportStatus(prev => ({ ...prev, [tc.id]: 'success' }));
-          setReportMsg(prev => ({ ...prev, [tc.id]: 'Logged to Jira' }));
+          setReportMsg(prev => ({ ...prev, [tc.id]: `Logged to Jira (${data.key || 'Success'})` }));
         } else {
           setReportStatus(prev => ({ ...prev, [tc.id]: 'error' }));
-          setReportMsg(prev => ({ ...prev, [tc.id]: 'Failed to log to Jira' }));
+          setReportMsg(prev => ({ ...prev, [tc.id]: data.error || 'Failed to log to Jira' }));
         }
       }
     } catch (err: any) {
@@ -106,7 +114,9 @@ export default function BugPanel({
     }
   };
 
-  const isTargetConfigured = targetPlatform === 'ado' ? Boolean(adoOrgUrl && adoPat && adoProject) : Boolean(jiraUrl && projectKey);
+  const isTargetConfigured = targetPlatform === 'ado' 
+    ? Boolean(adoOrgUrl && adoPat && adoProject) 
+    : Boolean(jiraUrl && projectKey && jiraUsername && jiraToken);
 
   return (
     <div className="bug-panel">

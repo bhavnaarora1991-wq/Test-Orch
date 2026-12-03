@@ -127,8 +127,9 @@ body {
 .main-content {
   flex: 1;
   margin-left: 260px;
-  padding: 40px;
-  max-width: 1240px;
+  padding: 32px 36px;
+  width: calc(100% - 260px);
+  max-width: 100%;
 }
 
 .page-header {

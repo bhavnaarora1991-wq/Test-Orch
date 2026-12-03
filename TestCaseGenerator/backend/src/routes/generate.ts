@@ -9,7 +9,7 @@ import multer from 'multer';
 import * as mammoth from 'mammoth';
 import { fetchJiraStory, uploadTestCaseToJira, createJiraBug } from '../services/mcpClient';
 import { retrieveRagContext, buildRagPromptBlock } from '../services/ragService';
-import { extractPdfText } from '../utils/pdfExtractor';
+import { extractTextFromBuffer } from '../services/fileIntakeService';
 
 const router = Router();
 const upload = multer({ storage: multer.memoryStorage() });
@@ -24,29 +24,14 @@ router.post('/', upload.single('file'), async (req: Request, res: Response): Pro
     const type = req.body.type;
 
     if (req.file) {
-      let fileText = '';
-      const ext = req.file.originalname.split('.').pop()?.toLowerCase();
-      if (ext === 'pdf') {
-        fileText = await extractPdfText(req.file.buffer);
-      } else if (ext === 'docx') {
-        const result = await mammoth.extractRawText({ buffer: req.file.buffer });
-        fileText = result.value;
-      } else if (ext === 'txt') {
-        fileText = req.file.buffer.toString('utf-8');
-      } else {
-        res.status(400).json({ error: 'Unsupported file type. Use .pdf, .docx, or .txt' });
-        return;
-      }
-
-      // Truncate large files to ~4000 chars (~1000 tokens) to stay within model limits
-      const MAX_FILE_CHARS = 4000;
-      if (fileText.length > MAX_FILE_CHARS) {
-        console.warn(`[generate] File too large (${fileText.length} chars), truncating to ${MAX_FILE_CHARS} chars.`);
-        fileText = fileText.slice(0, MAX_FILE_CHARS) + '\n\n[...content truncated for token limit]';
+      const extracted = await extractTextFromBuffer(req.file.buffer, req.file.originalname);
+      const fileText = extracted.text;
+      if (extracted.truncated) {
+        console.warn(`[generate] File "${extracted.name}" too large (${extracted.charCount} chars), truncated to stay within LLM limits.`);
       }
 
       // Combine existing requirement with file context
-      reqRequirement = reqRequirement ? `${reqRequirement}\n\nFile Content:\n${fileText}` : fileText;
+      reqRequirement = reqRequirement ? `${reqRequirement}\n\nFile Content (${extracted.name}):\n${fileText}` : `File: ${extracted.name}\n\n${fileText}`;
     }
 
     if (!reqRequirement?.trim()) {
@@ -81,26 +66,39 @@ router.post('/', upload.single('file'), async (req: Request, res: Response): Pro
       }
     }
 
-    // RAG Augmentation: retrieve relevant guideline chunks & past defects based on requirement
+    // Optional strict anti-hallucination grounding & RAG control
+    const strictMode = req.body.strictMode === true || req.body.strictMode === 'true';
+    const useRag = req.body.useRag === undefined
+      ? !strictMode
+      : req.body.useRag === true || req.body.useRag === 'true';
+    const storyCategory: string | undefined = req.body.storyCategory
+      ? String(req.body.storyCategory).trim()
+      : undefined;
+
+    // RAG Augmentation: retrieve relevant guideline chunks & past defects only when enabled
     let augmentedRequirement = reqRequirement;
-    try {
-      const ragContext = retrieveRagContext(reqRequirement);
-      if (ragContext.hasContext) {
-        console.log(`[RAG] Retrieved ${ragContext.docChunks.length} doc chunks & ${ragContext.relevantBugs.length} related past bugs.`);
-        const ragBlock = buildRagPromptBlock(ragContext);
-        augmentedRequirement = `${reqRequirement}${ragBlock}`;
+    if (useRag) {
+      try {
+        const ragContext = retrieveRagContext(reqRequirement);
+        if (ragContext.hasContext) {
+          console.log(`[RAG] Retrieved ${ragContext.docChunks.length} doc chunks & ${ragContext.relevantBugs.length} related past bugs.`);
+          const ragBlock = buildRagPromptBlock(ragContext);
+          augmentedRequirement = `${reqRequirement}${ragBlock}`;
+        }
+      } catch (e) {
+        console.warn('[RAG] Retrieval failed, proceeding with original requirement:', e);
       }
-    } catch (e) {
-      console.warn('[RAG] Retrieval failed, proceeding with original requirement:', e);
+    } else {
+      console.log('[RAG] Skipped (strict story-only grounding mode).');
     }
 
     // Final safety: cap total requirement length before sending to any LLM
-    const MAX_REQ_CHARS = 8000;
+    const MAX_REQ_CHARS = 14000;
     if (augmentedRequirement.length > MAX_REQ_CHARS) {
       console.warn(`[generate] Requirement too long (${augmentedRequirement.length} chars), capping at ${MAX_REQ_CHARS}.`);
       augmentedRequirement = augmentedRequirement.slice(0, MAX_REQ_CHARS) + '\n\n[...truncated]';
     }
-    console.log(`[generate] Final requirement length (with RAG): ${augmentedRequirement.length} chars`);
+    console.log(`[generate] Final requirement length (strictMode=${strictMode}, useRag=${useRag}): ${augmentedRequirement.length} chars`);
 
     let result;
     if (provider === 'copilot') {
@@ -109,28 +107,28 @@ router.post('/', upload.single('file'), async (req: Request, res: Response): Pro
         res.status(400).json({ error: 'Copilot API Key / Token is required.' });
         return;
       }
-      result = await generateWithCopilot(augmentedRequirement, model, apiKey, endpoint || '', type || 'cases');
+      result = await generateWithCopilot(augmentedRequirement, model, apiKey, endpoint || '', type || 'cases', strictMode, storyCategory);
     } else if (provider === 'groq') {
       console.log('[generate] Calling Groq Service...');
       if (!apiKey) {
         res.status(400).json({ error: 'Groq API Key is required.' });
         return;
       }
-      result = await generateWithGroq(augmentedRequirement, model, apiKey, type || 'cases');
+      result = await generateWithGroq(augmentedRequirement, model, apiKey, type || 'cases', strictMode, storyCategory);
     } else if (provider === 'openai') {
       console.log('[generate] Calling OpenAI Service...');
       if (!apiKey) {
         res.status(400).json({ error: 'OpenAI API Key is required.' });
         return;
       }
-      result = await generateWithOpenAI(augmentedRequirement, model, apiKey, type || 'cases');
+      result = await generateWithOpenAI(augmentedRequirement, model, apiKey, type || 'cases', strictMode, storyCategory);
     } else if (provider === 'anthropic') {
       console.log('[generate] Calling Anthropic Service...');
       if (!apiKey) {
         res.status(400).json({ error: 'Anthropic API Key is required.' });
         return;
       }
-      result = await generateWithAnthropic(augmentedRequirement, model, apiKey, type || 'cases');
+      result = await generateWithAnthropic(augmentedRequirement, model, apiKey, type || 'cases', strictMode, storyCategory);
     } else if (provider === 'gemini') {
       console.log('[generate] Calling Gemini Service...');
       if (!apiKey) {
@@ -146,7 +144,10 @@ router.post('/', upload.single('file'), async (req: Request, res: Response): Pro
     if (type === 'plan') {
       res.json({ testPlan: result });
     } else {
-      res.json({ testCases: result, count: result.length });
+      const normalizedCases = Array.isArray(result) && storyCategory
+        ? result.map((tc: any) => ({ ...tc, category: storyCategory }))
+        : result;
+      res.json({ testCases: normalizedCases, count: normalizedCases.length });
     }
   } catch (error: unknown) {
     console.error('Generation error:', error);

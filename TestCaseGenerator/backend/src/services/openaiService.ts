@@ -1,12 +1,17 @@
 import { parseTestCases } from '../utils/parser';
-import { buildEnhancedPrompt, buildEnhancedPlanPrompt } from '../utils/prompt';
+import { buildEnhancedPrompt, buildStrictGroundedPrompt, buildEnhancedPlanPrompt } from '../utils/prompt';
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 
 // Using centralized prompts
 
-function buildMessages(requirement: string, type: 'cases' | 'plan') {
-  let systemContent = type === 'plan' ? buildEnhancedPlanPrompt(requirement) : buildEnhancedPrompt(requirement);
+function buildMessages(requirement: string, type: 'cases' | 'plan', strictMode = false, storyCategory?: string) {
+  let systemContent =
+    type === 'plan'
+      ? buildEnhancedPlanPrompt(requirement)
+      : strictMode
+      ? buildStrictGroundedPrompt(requirement, storyCategory)
+      : buildEnhancedPrompt(requirement);
   let userPrompt = '';
 
   if (requirement.includes('Jira Story:')) {
@@ -67,9 +72,11 @@ export async function generateWithOpenAI(
   requirement: string,
   model: string,
   apiKey: string,
-  type: 'cases' | 'plan' = 'cases'
+  type: 'cases' | 'plan' = 'cases',
+  strictMode = false,
+  storyCategory?: string
 ) {
-  const messages = buildMessages(requirement, type);
+  const messages = buildMessages(requirement, type, strictMode, storyCategory);
   const response = await makeRequest(model, messages, apiKey);
 
   if (!response.ok) {

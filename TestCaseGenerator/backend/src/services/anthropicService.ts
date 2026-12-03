@@ -1,5 +1,5 @@
 import { parseTestCases } from '../utils/parser';
-import { buildEnhancedPrompt, buildEnhancedPlanPrompt } from '../utils/prompt';
+import { buildEnhancedPrompt, buildStrictGroundedPrompt, buildEnhancedPlanPrompt } from '../utils/prompt';
 
 const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
 
@@ -31,11 +31,23 @@ Generate the output now:`;
   return userPrompt;
 }
 
-async function makeRequest(model: string, userMessage: string, apiKey: string, type: 'cases' | 'plan') {
+async function makeRequest(
+  model: string,
+  userMessage: string,
+  apiKey: string,
+  type: 'cases' | 'plan',
+  strictMode = false,
+  storyCategory?: string
+) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 60000); 
 
-  const systemContent = type === 'plan' ? buildEnhancedPlanPrompt('') : buildEnhancedPrompt('');
+  const systemContent =
+    type === 'plan'
+      ? buildEnhancedPlanPrompt('')
+      : strictMode
+      ? buildStrictGroundedPrompt('', storyCategory)
+      : buildEnhancedPrompt('');
 
   try {
     const response = await fetch(ANTHROPIC_URL, {
@@ -64,10 +76,12 @@ export async function generateWithAnthropic(
   requirement: string,
   model: string,
   apiKey: string,
-  type: 'cases' | 'plan' = 'cases'
+  type: 'cases' | 'plan' = 'cases',
+  strictMode = false,
+  storyCategory?: string
 ) {
   const userMessage = buildMessages(requirement, type);
-  const response = await makeRequest(model, userMessage, apiKey, type);
+  const response = await makeRequest(model, userMessage, apiKey, type, strictMode, storyCategory);
 
   if (!response.ok) {
     const errText = await response.text();

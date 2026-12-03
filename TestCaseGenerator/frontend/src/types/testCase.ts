@@ -4,6 +4,7 @@ export interface TestCase {
   preconditions: string;
   testSteps: string;
   expectedResult: string;
+  actualResult?: string;
   testType: 'Functional' | 'Non-Functional';
   priority: 'High' | 'Medium' | 'Low';
   category: string;

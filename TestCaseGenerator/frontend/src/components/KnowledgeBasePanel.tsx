@@ -533,9 +533,45 @@ export default function KnowledgeBasePanel({ adoOrgUrl = '', adoProject = '', ad
                 <div style={{ marginBottom: 20 }}>
                   <h5 style={{ color: 'var(--primary)', marginBottom: 8 }}>📄 Matched Document Guidelines</h5>
                   {testResults.docChunks.map((c: any, i: number) => (
-                    <div key={i} style={{ padding: 12, borderRadius: 8, background: 'rgba(75, 108, 183, 0.05)', border: '1px solid rgba(75, 108, 183, 0.2)', marginBottom: 8 }}>
-                      <strong style={{ color: 'var(--secondary)' }}>From: {c.docName}</strong> (Score: {c.score.toFixed(2)})
-                      <p style={{ margin: '6px 0 0 0', fontSize: '0.9rem', color: 'var(--text)' }}>{c.text}</p>
+                    <div 
+                      key={i} 
+                      style={{ 
+                        padding: 14, 
+                        borderRadius: 8, 
+                        background: i === 0 ? 'rgba(46, 204, 113, 0.08)' : 'rgba(75, 108, 183, 0.05)', 
+                        border: i === 0 ? '1.5px solid #27ae60' : '1px solid rgba(75, 108, 183, 0.2)', 
+                        marginBottom: 10,
+                        position: 'relative'
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          {i === 0 && (
+                            <span style={{ 
+                              background: '#27ae60', 
+                              color: 'white', 
+                              padding: '2px 8px', 
+                              borderRadius: 12, 
+                              fontSize: '0.75rem', 
+                              fontWeight: 700 
+                            }}>
+                              ⭐ TOP RANKED (#1)
+                            </span>
+                          )}
+                          <strong style={{ color: 'var(--secondary)' }}>From: {c.docName}</strong>
+                        </div>
+                        <span style={{ 
+                          fontSize: '0.8rem', 
+                          fontWeight: 700, 
+                          color: i === 0 ? '#27ae60' : 'var(--muted)',
+                          background: 'rgba(0,0,0,0.04)',
+                          padding: '2px 8px',
+                          borderRadius: 6
+                        }}>
+                          Match Score: {c.score.toFixed(1)}
+                        </span>
+                      </div>
+                      <p style={{ margin: '8px 0 0 0', fontSize: '0.9rem', color: 'var(--text)', whiteSpace: 'pre-wrap', lineHeight: 1.5 }}>{c.text}</p>
                     </div>
                   ))}
                 </div>

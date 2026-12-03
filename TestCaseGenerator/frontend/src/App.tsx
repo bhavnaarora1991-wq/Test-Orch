@@ -16,7 +16,15 @@ import {
   CheckCircle2,
   XCircle,
   CloudUpload,
-  Database
+  Database,
+  Cpu,
+  GitBranch,
+  Globe,
+  KeyRound,
+  Eye,
+  EyeOff,
+  ArrowRight,
+  Link2
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { TestCase } from './types/testCase';
@@ -24,6 +32,11 @@ import TestCaseTable from './components/TestCaseTable';
 import ExecutionPanel from './components/ExecutionPanel';
 import BugPanel from './components/BugPanel';
 import KnowledgeBasePanel from './components/KnowledgeBasePanel';
+import BoardUrlImporter from './components/BoardUrlImporter';
+import MultiFileImporter from './components/MultiFileImporter';
+import {
+  extractTestDataFields
+} from './utils/testDataExtractor';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 /** Extract a Jira issue key from either a plain ID or a full Atlassian URL */
@@ -88,7 +101,7 @@ Check if each test case is strictly derived from the acceptance criteria.
 Flag any that introduce new functionality.`;
 
 type ActiveMenu = 'dashboard' | 'plan' | 'cases' | 'execute' | 'bugs' | 'knowledge' | 'settings';
-type ActivePanel = 'file' | 'instructions' | null;
+type ActivePanel = 'file' | 'board' | 'instructions' | null;
 
 const GROQ_MODELS = [
   'openai/gpt-oss-120b',
@@ -136,6 +149,9 @@ export default function App() {
     return 'dashboard';
   });
   const [activePanel, setActivePanel] = useState<ActivePanel>('file');
+  const [isJiraAdoOpen, setIsJiraAdoOpen] = useState(true);
+  const [isUploadOpen, setIsUploadOpen] = useState(false);
+  const [isInstructionsOpen, setIsInstructionsOpen] = useState(false);
 
   const [storyId, setStoryId] = useState('');
   const [instructions, setInstructions] = useState('');
@@ -148,6 +164,10 @@ export default function App() {
   // Jira Integration States
   const [jiraUrl, setJiraUrl] = useState(localStorage.getItem('jira_url') || '');
   const [jiraProjectKey, setJiraProjectKey] = useState(localStorage.getItem('jira_project_key') || '');
+  const [jiraUsername, setJiraUsername] = useState(localStorage.getItem('jira_username') || '');
+  const [jiraToken, setJiraToken] = useState(localStorage.getItem('jira_token') || '');
+  const [jiraStatus, setJiraStatus] = useState<'idle' | 'testing' | 'valid' | 'invalid'>('idle');
+  const [jiraErrorMsg, setJiraErrorMsg] = useState('');
   const [showJiraModal, setShowJiraModal] = useState(false);
 
   // Azure DevOps (ADO) Integration States
@@ -163,9 +183,16 @@ export default function App() {
   const [jiraStoryPreview, setJiraStoryPreview] = useState<{ key: string; details: string; source?: 'jira' | 'ado' } | null>(null);
   const [jiraFetchError, setJiraFetchError] = useState('');
 
-  const [provider, setProvider] = useState<'ollama' | 'groq' | 'copilot' | 'openai' | 'anthropic' | 'gemini'>(
-    (localStorage.getItem('provider') as any) || 'groq'
-  );
+  const [provider, setProvider] = useState<'groq' | 'copilot' | 'openai' | 'anthropic'>(() => {
+    const saved = localStorage.getItem('provider');
+    if (saved === 'copilot' || saved === 'openai' || saved === 'anthropic' || saved === 'groq') {
+      return saved;
+    }
+    return 'groq';
+  });
+
+  const [isProvidersOpen, setIsProvidersOpen] = useState(true);
+  const [isWorkTrackingOpen, setIsWorkTrackingOpen] = useState(true);
 
   const [copilotKey, setCopilotKey] = useState(localStorage.getItem('copilot_key') || '');
   const [copilotEndpoint, setCopilotEndpoint] = useState(localStorage.getItem('copilot_endpoint') || 'https://models.inference.ai.azure.com');
@@ -205,6 +232,158 @@ export default function App() {
   const [executionResults, setExecutionResults] = useState<Record<string, any>>(
     JSON.parse(localStorage.getItem('execution_results') || '{}')
   );
+
+  // Shared Test Data, Target URL, and Valid Credentials (blank until entered by user; remembered in current session across Create -> Execute)
+  const [automationTargetUrl, setAutomationTargetUrl] = useState<string>('');
+  const [validCredentials, setValidCredentials] = useState<{ username: string; password: string }>({
+    username: '',
+    password: ''
+  });
+  const [showValidPassword, setShowValidPassword] = useState(false);
+
+  const [testDataMap, setTestDataMap] = useState<Record<string, Record<string, string>>>({});
+  const [fileNamesMap, setFileNamesMap] = useState<Record<string, Record<string, string>>>({});
+  const [uploadingKey, setUploadingKey] = useState<string | null>(null);
+
+  const handleTestDataChange = (tcId: string, fieldKey: string, value: string) => {
+    setTestDataMap(prev => ({
+      ...prev,
+      [tcId]: {
+        ...(prev[tcId] || {}),
+        [fieldKey]: value
+      }
+    }));
+  };
+
+  const handleUpdateTestCase = (tcId: string, updates: Partial<TestCase>) => {
+    setTestCases(prev =>
+      prev.map(tc => (tc.id === tcId ? { ...tc, ...updates } : tc))
+    );
+  };
+
+  const getActiveLlmConfig = () => {
+    if (provider === 'copilot') {
+      return { model: selectedCopilotModel, apiKey: copilotKey, endpoint: copilotEndpoint };
+    }
+    if (provider === 'openai') {
+      return { model: selectedOpenaiModel, apiKey: openaiKey, endpoint: '' };
+    }
+    if (provider === 'anthropic') {
+      return { model: selectedAnthropicModel, apiKey: anthropicKey, endpoint: '' };
+    }
+    return { model: selectedGroqModel, apiKey: groqKey, endpoint: '' };
+  };
+
+  const handleBoardBatchComplete = (cases: TestCase[], _combinedContext: string, batchTitle: string, isNewBatch = false) => {
+    const sequentialCases = cases.map((tc, idx) => ({
+      ...tc,
+      id: `TC_${String(idx + 1).padStart(3, '0')}`
+    }));
+    setTestCases(sequentialCases);
+    setTestPlanContent('');
+
+    const freshResults: Record<string, any> = {};
+    sequentialCases.forEach(tc => {
+      freshResults[tc.id] = 'Not Started';
+    });
+    setExecutionResults(freshResults);
+    localStorage.setItem('execution_results', JSON.stringify(freshResults));
+    localStorage.removeItem('playwright_execution_details');
+
+    // Keep Target URL, Valid Credentials, and Test Data blank on a fresh batch until the user explicitly enters them
+    if (isNewBatch) {
+      setAutomationTargetUrl('');
+      setValidCredentials({ username: '', password: '' });
+      setTestDataMap({});
+      setFileNamesMap({});
+      localStorage.removeItem('automation_target_url');
+      localStorage.removeItem('automation_valid_credentials');
+      localStorage.removeItem('playwright_test_data');
+    }
+
+    setHistory(prev => {
+      const existingIdx = prev.findIndex(h => h.title === batchTitle && Date.now() - new Date(h.timestamp).getTime() < 5 * 60 * 1000);
+      const entry: HistoryItem = {
+        type: 'cases',
+        title: batchTitle,
+        count: sequentialCases.length,
+        timestamp: new Date().toISOString()
+      };
+      if (existingIdx >= 0) {
+        const copy = [...prev];
+        copy[existingIdx] = entry;
+        return copy;
+      }
+      return [entry, ...prev];
+    });
+  };
+
+  const handleFilePlanGenerated = (planMarkdown: string, title: string) => {
+    setTestPlanContent(planMarkdown);
+    setTestCases([]);
+    setHistory(prev => [
+      {
+        type: 'plan',
+        title,
+        count: 1,
+        timestamp: new Date().toISOString()
+      },
+      ...prev
+    ]);
+  };
+
+  const handleAutomationFileUpload = async (tcId: string, fieldKey: string, file: File | null) => {
+    if (!file) return;
+    const uploadToken = `${tcId}_${fieldKey}`;
+    setUploadingKey(uploadToken);
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      const res = await fetch('http://localhost:3001/api/automation/upload-attachment', {
+        method: 'POST',
+        body: formData
+      });
+      const data = await res.json();
+      if (res.ok && data.success && data.filePath) {
+        handleTestDataChange(tcId, fieldKey, data.filePath);
+        setFileNamesMap(prev => ({
+          ...prev,
+          [tcId]: { ...(prev[tcId] || {}), [fieldKey]: `${data.fileName} (${(data.size / 1024).toFixed(1)} KB)` }
+        }));
+      } else {
+        alert('Failed to upload attachment file: ' + (data.error || 'Server error'));
+      }
+    } catch (err: any) {
+      alert('File upload error: ' + (err?.message || 'Network error'));
+    } finally {
+      setUploadingKey(null);
+    }
+  };
+
+  const applyValidCredentialsToCases = (creds: { username: string; password: string }) => {
+    setTestDataMap(prev => {
+      const next = { ...prev };
+      for (const tc of testCases) {
+        const fields = extractTestDataFields(tc);
+        const combined = `${tc.summary || ''} ${tc.testSteps || ''}`.toLowerCase();
+        const isInvalidUserTest = /\b(invalid|incorrect|wrong|non-?existent|locked|empty|blank)\s+(email|username|user)/i.test(combined);
+        const isInvalidPassTest = /\b(invalid|incorrect|wrong|empty|blank)\s+password/i.test(combined);
+        const tcData = { ...(next[tc.id] || {}) };
+        let touched = false;
+        for (const f of fields) {
+          if (f.key === 'username' && f.required && creds.username && !isInvalidUserTest) {
+            tcData[f.key] = creds.username;
+            touched = true;
+          } else if (f.key === 'password' && f.required && creds.password && !isInvalidPassTest) {
+            tcData[f.key] = creds.password;
+            touched = true;
+          }
+        }
+        if (touched) next[tc.id] = tcData;
+      }
+      return next;
+    });
+  };
 
   interface HistoryItem {
     type: 'plan' | 'cases';
@@ -478,7 +657,16 @@ export default function App() {
       setJiraStoryPreview(null);
       setJiraFetchError('');
       try {
-        const res = await fetch(`http://localhost:3001/api/jira-story/${key}`);
+        const res = await fetch('http://localhost:3001/api/jira-story-details', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            issueKey: key,
+            url: jiraUrl,
+            username: jiraUsername,
+            token: jiraToken
+          })
+        });
         const data = await res.json();
         if (res.ok && data.success) {
           setJiraStoryPreview({ key: data.issueKey, details: data.details, source: 'jira' });
@@ -540,7 +728,16 @@ export default function App() {
             const key = extractJiraKey(raw);
             if (key) {
               try {
-                const res = await fetch(`http://localhost:3001/api/jira-story/${key}`);
+                const res = await fetch('http://localhost:3001/api/jira-story-details', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    issueKey: key,
+                    url: jiraUrl,
+                    username: jiraUsername,
+                    token: jiraToken
+                  })
+                });
                 const data = await res.json();
                 if (res.ok && data.success) {
                   details = data.details || '';
@@ -628,6 +825,23 @@ export default function App() {
         setTestCases(sequentialCases);
         setTestPlanContent('');
         count = sequentialCases.length;
+
+        // Reset execution statuses, details, credentials, and test data (stay blank until user enters them)
+        const freshResults: Record<string, any> = {};
+        sequentialCases.forEach((tc: any) => {
+          freshResults[tc.id] = 'Not Started';
+        });
+        setExecutionResults(freshResults);
+        localStorage.setItem('execution_results', JSON.stringify(freshResults));
+        localStorage.removeItem('playwright_execution_details');
+
+        setAutomationTargetUrl('');
+        setValidCredentials({ username: '', password: '' });
+        setTestDataMap({});
+        setFileNamesMap({});
+        localStorage.removeItem('automation_target_url');
+        localStorage.removeItem('automation_valid_credentials');
+        localStorage.removeItem('playwright_test_data');
       }
 
       // Save to history
@@ -709,6 +923,16 @@ export default function App() {
     setUploadedFile(null);
     setTestCases([]);
     setTestPlanContent('');
+    setExecutionResults({});
+    setTestDataMap({});
+    setFileNamesMap({});
+    setAutomationTargetUrl('');
+    setValidCredentials({ username: '', password: '' });
+    localStorage.removeItem('execution_results');
+    localStorage.removeItem('playwright_execution_details');
+    localStorage.removeItem('playwright_test_data');
+    localStorage.removeItem('automation_target_url');
+    localStorage.removeItem('automation_valid_credentials');
     setMessage({ text: '', type: '' });
     setActivePanel('file');
     setJiraFetchStatus('idle');
@@ -720,16 +944,28 @@ export default function App() {
   const handleDownload = () => {
     if (activeMenu === 'cases' && testCases.length > 0) {
       try {
-        const headers = ['ID', 'Summary', 'Preconditions', 'Test Steps', 'Expected Result', 'Type', 'Category'];
+        const headers = ['ID', 'Summary', 'Preconditions', 'Test Steps', 'Test Data', 'Expected Result', 'Actual Result', 'Type', 'Category'];
         const csvContent = [
           headers.join(','),
           ...testCases.map(tc => {
+            const fields = extractTestDataFields(tc);
+            const tcData = testDataMap[tc.id] || {};
+            const testDataStr = fields.length === 0
+              ? 'No input data required'
+              : fields
+                  .map(f => {
+                    const val = tcData[f.key] ?? '';
+                    return `${f.label}: ${val || (f.required ? '(empty)' : '(blank)')}`;
+                  })
+                  .join(' | ');
             return [
               `"${(tc.id || '').replace(/"/g, '""')}"`,
               `"${(tc.summary || '').replace(/"/g, '""')}"`,
               `"${(tc.preconditions || '').replace(/"/g, '""')}"`,
               `"${(tc.testSteps || '').replace(/"/g, '""')}"`,
+              `"${testDataStr.replace(/"/g, '""')}"`,
               `"${(tc.expectedResult || '').replace(/"/g, '""')}"`,
+              `"${(tc.actualResult || '').replace(/"/g, '""')}"`,
               `"${(tc.testType || '').replace(/"/g, '""')}"`,
               `"${(tc.category || '').replace(/"/g, '""')}"`
             ].join(',');
@@ -864,429 +1100,460 @@ export default function App() {
         )}
 
         {activeMenu === 'settings' ? (
-          <div className="settings-panel" style={{ background: 'var(--surface)', padding: 32, borderRadius: 'var(--radius)', border: '1px solid var(--border)', boxShadow: 'var(--shadow)' }}>
-            <h2 style={{ marginBottom: 24, color: 'var(--secondary)' }}>API Configuration</h2>
-            
-            <div style={{ marginBottom: 24 }}>
-              <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🔌 Provider</label>
-              <div style={{ display: 'flex', gap: 12 }}>
-                {[
-                  { id: 'groq', label: 'Groq (Cloud)' },
-                  { id: 'copilot', label: 'Copilot (Cloud)' },
-                  { id: 'openai', label: 'OpenAI (Cloud)' },
-                  { id: 'anthropic', label: 'Anthropic (Cloud)' },
-                  { id: 'gemini', label: 'Gemini (Cloud)' },
-                  { id: 'ollama', label: 'Local (Ollama)' }
-                ].map(p => (
-                  <button 
-                    key={p.id}
-                    onClick={() => {
-                      setProvider(p.id as any);
-                      localStorage.setItem('provider', p.id);
-                    }}
-                    style={{ 
-                      flex: 1, 
-                      padding: 12, 
-                      borderRadius: 8, 
-                      border: `1.5px solid ${provider === p.id ? 'var(--primary)' : 'var(--border)'}`, 
-                      background: provider === p.id ? 'rgba(75, 108, 183, 0.08)' : 'transparent', 
-                      color: provider === p.id ? 'var(--primary)' : 'var(--text)', 
-                      fontWeight: 600, 
-                      cursor: 'pointer',
-                      transition: 'all 0.2s ease'
-                    }}
-                  >
-                    {p.label}
-                  </button>
-                ))}
+          <div className="accordion">
+            {/* Panel 1: API Configuration (AI Providers) */}
+            <div className={`panel ${isProvidersOpen ? 'expanded' : ''}`}>
+              <div className="panel-header" onClick={() => setIsProvidersOpen(!isProvidersOpen)}>
+                <div className="panel-title">
+                  <Cpu className="panel-icon" />
+                  API Configuration (AI Providers)
+                </div>
+                <ChevronDown className="chevron" />
+              </div>
+              <div className="panel-body" style={{ maxHeight: isProvidersOpen ? '2000px' : '0' }}>
+                <div style={{ marginBottom: 24 }}>
+                  <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🔌 Provider</label>
+                  <div style={{ display: 'flex', gap: 12 }}>
+                    {[
+                      { id: 'groq', label: 'Groq (Cloud)' },
+                      { id: 'copilot', label: 'Copilot (Cloud)' },
+                      { id: 'openai', label: 'OpenAI (Cloud)' },
+                      { id: 'anthropic', label: 'Anthropic (Cloud)' }
+                    ].map(p => (
+                      <button 
+                        key={p.id}
+                        type="button"
+                        onClick={() => {
+                          setProvider(p.id as any);
+                          localStorage.setItem('provider', p.id);
+                        }}
+                        style={{ 
+                          flex: 1, 
+                          padding: 12, 
+                          borderRadius: 8, 
+                          border: `1.5px solid ${provider === p.id ? 'var(--primary)' : 'var(--border)'}`, 
+                          background: provider === p.id ? 'rgba(75, 108, 183, 0.08)' : 'transparent', 
+                          color: provider === p.id ? 'var(--primary)' : 'var(--text)', 
+                          fontWeight: 600, 
+                          cursor: 'pointer',
+                          transition: 'all 0.2s ease'
+                        }}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {provider === 'copilot' && (
+                  <>
+                    <div style={{ marginBottom: 24 }}>
+                      <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>
+                        🔗 Copilot Endpoint / Resource URL
+                      </label>
+                      <input 
+                        type="text" 
+                        placeholder="https://<resource>.openai.azure.com or https://models.inference.ai.azure.com" 
+                        value={copilotEndpoint}
+                        onChange={(e) => {
+                          setCopilotEndpoint(e.target.value);
+                          localStorage.setItem('copilot_endpoint', e.target.value);
+                          setCopilotStatus('idle');
+                        }}
+                      />
+                      <small style={{ color: 'var(--muted)', display: 'block', marginTop: 4 }}>
+                        Supports Azure OpenAI endpoints or GitHub Copilot / Azure AI Models (<code style={{ background: '#eee', padding: '2px 4px', borderRadius: 4 }}>https://models.inference.ai.azure.com</code>).
+                      </small>
+                    </div>
+
+                    <div style={{ marginBottom: 24 }}>
+                      <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>
+                        🔑 Copilot API Key / Token
+                      </label>
+                      <div style={{ display: 'flex', gap: 12 }}>
+                        <input 
+                          type="password" 
+                          placeholder="Enter Azure OpenAI key or GitHub token..." 
+                          value={copilotKey}
+                          onChange={(e) => {
+                            setCopilotKey(e.target.value);
+                            setCopilotStatus('idle');
+                          }}
+                        />
+                        <button 
+                          className="btn btn-primary"
+                          onClick={handleTestCopilot}
+                          disabled={!copilotKey || copilotStatus === 'testing'}
+                        >
+                          {copilotStatus === 'testing' ? 'Testing...' : 'Test Connection'}
+                        </button>
+                      </div>
+                      {copilotStatus === 'valid' && (
+                        <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Copilot connection successful!</p>
+                      )}
+                      {copilotStatus === 'invalid' && (
+                        <p style={{ color: '#c0392b', marginTop: 8, fontSize: '0.9rem' }}>
+                          ✗ {copilotErrorMsg || 'Connection failed. Check your endpoint, API key, and model name.'}
+                        </p>
+                      )}
+                    </div>
+
+                    <div style={{ marginBottom: 24 }}>
+                      <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>
+                        🤖 Copilot Model / Deployment Name
+                      </label>
+                      <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+                        <select 
+                          value={selectedCopilotModel}
+                          onChange={(e) => {
+                            setSelectedCopilotModel(e.target.value);
+                            localStorage.setItem('copilot_model', e.target.value);
+                          }}
+                          style={{ flex: 1 }}
+                        >
+                          {COPILOT_MODELS.map(m => (
+                            <option key={m} value={m}>{m} {m === 'gpt-4o' ? '(Recommended)' : ''}</option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          placeholder="Or custom deployment name..."
+                          value={selectedCopilotModel}
+                          onChange={(e) => {
+                            setSelectedCopilotModel(e.target.value);
+                            localStorage.setItem('copilot_model', e.target.value);
+                          }}
+                          style={{ flex: 1 }}
+                        />
+                      </div>
+                      <small style={{ color: 'var(--muted)', display: 'block', marginTop: 4 }}>
+                        Pick a standard model or enter your exact Azure deployment name.
+                      </small>
+                    </div>
+                  </>
+                )}
+
+                {provider === 'groq' && (
+                  <>
+                    <div style={{ marginBottom: 24 }}>
+                      <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🔑 Groq API Key</label>
+                      <div style={{ display: 'flex', gap: 12 }}>
+                        <input 
+                          type="password" 
+                          placeholder="gsk_..." 
+                          value={groqKey}
+                          onChange={(e) => {
+                            setGroqKey(e.target.value);
+                            setGroqStatus('idle');
+                          }}
+                        />
+                        <button 
+                          className="btn btn-primary"
+                          onClick={handleTestGroq}
+                          disabled={!groqKey || groqStatus === 'testing'}
+                        >
+                          {groqStatus === 'testing' ? 'Testing...' : 'Test Connection'}
+                        </button>
+                      </div>
+                      {groqStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Connection successful!</p>}
+                      {groqStatus === 'invalid' && <p style={{ color: '#c0392b', marginTop: 8, fontSize: '0.9rem' }}>✗ Invalid API key</p>}
+                    </div>
+                    <div style={{ marginBottom: 24 }}>
+                      <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🤖 Groq Model</label>
+                      <select 
+                        value={selectedGroqModel}
+                        onChange={(e) => setSelectedGroqModel(e.target.value)}
+                      >
+                        {GROQ_MODELS.map(m => (
+                          <option key={m} value={m}>{m}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </>
+                )}
+
+                {provider === 'openai' && (
+                  <>
+                    <div style={{ marginBottom: 24 }}>
+                      <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🔑 OpenAI API Key</label>
+                      <div style={{ display: 'flex', gap: 12 }}>
+                        <input 
+                          type="password" 
+                          placeholder="sk-..." 
+                          value={openaiKey}
+                          onChange={(e) => {
+                            setOpenaiKey(e.target.value);
+                            setOpenaiStatus('idle');
+                          }}
+                        />
+                        <button 
+                          className="btn btn-primary"
+                          onClick={handleTestOpenAI}
+                          disabled={!openaiKey || openaiStatus === 'testing'}
+                        >
+                          {openaiStatus === 'testing' ? 'Testing...' : 'Test Connection'}
+                        </button>
+                      </div>
+                      {openaiStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Connection successful!</p>}
+                      {openaiStatus === 'invalid' && <p style={{ color: '#c0392b', marginTop: 8, fontSize: '0.9rem' }}>✗ Invalid API key</p>}
+                    </div>
+                    <div style={{ marginBottom: 24 }}>
+                      <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🤖 OpenAI Model</label>
+                      <select 
+                        value={selectedOpenaiModel}
+                        onChange={(e) => setSelectedOpenaiModel(e.target.value)}
+                      >
+                        {OPENAI_MODELS.map(m => (
+                          <option key={m} value={m}>{m}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </>
+                )}
+
+                {provider === 'anthropic' && (
+                  <>
+                    <div style={{ marginBottom: 24 }}>
+                      <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🔑 Anthropic API Key</label>
+                      <div style={{ display: 'flex', gap: 12 }}>
+                        <input 
+                          type="password" 
+                          placeholder="sk-ant-..." 
+                          value={anthropicKey}
+                          onChange={(e) => {
+                            setAnthropicKey(e.target.value);
+                            setAnthropicStatus('idle');
+                          }}
+                        />
+                        <button 
+                          className="btn btn-primary"
+                          onClick={handleTestAnthropic}
+                          disabled={!anthropicKey || anthropicStatus === 'testing'}
+                        >
+                          {anthropicStatus === 'testing' ? 'Testing...' : 'Test Connection'}
+                        </button>
+                      </div>
+                      {anthropicStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Connection successful!</p>}
+                      {anthropicStatus === 'invalid' && <p style={{ color: '#c0392b', marginTop: 8, fontSize: '0.9rem' }}>✗ Invalid API key</p>}
+                    </div>
+                    <div style={{ marginBottom: 24 }}>
+                      <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🤖 Anthropic Model</label>
+                      <select 
+                        value={selectedAnthropicModel}
+                        onChange={(e) => setSelectedAnthropicModel(e.target.value)}
+                      >
+                        {ANTHROPIC_MODELS.map(m => (
+                          <option key={m} value={m}>{m}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </>
+                )}
               </div>
             </div>
 
-            {provider === 'copilot' && (
-              <>
-                <div style={{ marginBottom: 24 }}>
-                  <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>
-                    🔗 Copilot Endpoint / Resource URL
-                  </label>
-                  <input 
-                    type="text" 
-                    placeholder="https://<resource>.openai.azure.com or https://models.inference.ai.azure.com" 
-                    value={copilotEndpoint}
-                    onChange={(e) => {
-                      setCopilotEndpoint(e.target.value);
-                      localStorage.setItem('copilot_endpoint', e.target.value);
-                      setCopilotStatus('idle');
-                    }}
-                  />
-                  <small style={{ color: 'var(--muted)', display: 'block', marginTop: 4 }}>
-                    Supports Azure OpenAI endpoints or GitHub Copilot / Azure AI Models (<code style={{ background: '#eee', padding: '2px 4px', borderRadius: 4 }}>https://models.inference.ai.azure.com</code>).
-                  </small>
+            {/* Panel 2: Work Tracking Integrations */}
+            <div className={`panel ${isWorkTrackingOpen ? 'expanded' : ''}`}>
+              <div className="panel-header" onClick={() => setIsWorkTrackingOpen(!isWorkTrackingOpen)}>
+                <div className="panel-title">
+                  <GitBranch className="panel-icon" />
+                  Work Tracking Integrations (Jira & Azure DevOps)
                 </div>
-
-                <div style={{ marginBottom: 24 }}>
-                  <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>
-                    🔑 Copilot API Key / Token
-                  </label>
-                  <div style={{ display: 'flex', gap: 12 }}>
-                    <input 
-                      type="password" 
-                      placeholder="Enter Azure OpenAI key or GitHub token..." 
-                      value={copilotKey}
-                      onChange={(e) => {
-                        setCopilotKey(e.target.value);
-                        setCopilotStatus('idle');
-                      }}
-                    />
-                    <button 
-                      className="btn btn-primary"
-                      onClick={handleTestCopilot}
-                      disabled={!copilotKey || copilotStatus === 'testing'}
-                    >
-                      {copilotStatus === 'testing' ? 'Testing...' : 'Test Connection'}
-                    </button>
-                  </div>
-                  {copilotStatus === 'valid' && (
-                    <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Copilot connection successful!</p>
-                  )}
-                  {copilotStatus === 'invalid' && (
-                    <p style={{ color: '#c0392b', marginTop: 8, fontSize: '0.9rem' }}>
-                      ✗ {copilotErrorMsg || 'Connection failed. Check your endpoint, API key, and model name.'}
-                    </p>
-                  )}
-                </div>
-
-                <div style={{ marginBottom: 24 }}>
-                  <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>
-                    🤖 Copilot Model / Deployment Name
-                  </label>
-                  <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
-                    <select 
-                      value={selectedCopilotModel}
-                      onChange={(e) => {
-                        setSelectedCopilotModel(e.target.value);
-                        localStorage.setItem('copilot_model', e.target.value);
-                      }}
-                      style={{ flex: 1 }}
-                    >
-                      {COPILOT_MODELS.map(m => (
-                        <option key={m} value={m}>{m} {m === 'gpt-4o' ? '(Recommended)' : ''}</option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      placeholder="Or custom deployment name..."
-                      value={selectedCopilotModel}
-                      onChange={(e) => {
-                        setSelectedCopilotModel(e.target.value);
-                        localStorage.setItem('copilot_model', e.target.value);
-                      }}
-                      style={{ flex: 1 }}
-                    />
-                  </div>
-                  <small style={{ color: 'var(--muted)', display: 'block', marginTop: 4 }}>
-                    Pick a standard model or enter your exact Azure deployment name.
-                  </small>
-                </div>
-              </>
-            )}
-
-            {provider === 'groq' && (
-              <>
-                <div style={{ marginBottom: 24 }}>
-                  <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🔑 Groq API Key</label>
-                  <div style={{ display: 'flex', gap: 12 }}>
-                    <input 
-                      type="password" 
-                      placeholder="gsk_..." 
-                      value={groqKey}
-                      onChange={(e) => {
-                        setGroqKey(e.target.value);
-                        setGroqStatus('idle');
-                      }}
-                    />
-                    <button 
-                      className="btn btn-primary"
-                      onClick={handleTestGroq}
-                      disabled={!groqKey || groqStatus === 'testing'}
-                    >
-                      {groqStatus === 'testing' ? 'Testing...' : 'Test Connection'}
-                    </button>
-                  </div>
-                  {groqStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Connection successful!</p>}
-                  {groqStatus === 'invalid' && <p style={{ color: '#c0392b', marginTop: 8, fontSize: '0.9rem' }}>✗ Invalid API key</p>}
-                </div>
-                <div style={{ marginBottom: 24 }}>
-                  <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🤖 Groq Model</label>
-                  <select 
-                    value={selectedGroqModel}
-                    onChange={(e) => setSelectedGroqModel(e.target.value)}
-                  >
-                    {GROQ_MODELS.map(m => (
-                      <option key={m} value={m}>{m}</option>
-                    ))}
-                  </select>
-                </div>
-              </>
-            )}
-
-            {provider === 'openai' && (
-              <>
-                <div style={{ marginBottom: 24 }}>
-                  <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🔑 OpenAI API Key</label>
-                  <div style={{ display: 'flex', gap: 12 }}>
-                    <input 
-                      type="password" 
-                      placeholder="sk-..." 
-                      value={openaiKey}
-                      onChange={(e) => {
-                        setOpenaiKey(e.target.value);
-                        setOpenaiStatus('idle');
-                      }}
-                    />
-                    <button 
-                      className="btn btn-primary"
-                      onClick={handleTestOpenAI}
-                      disabled={!openaiKey || openaiStatus === 'testing'}
-                    >
-                      {openaiStatus === 'testing' ? 'Testing...' : 'Test Connection'}
-                    </button>
-                  </div>
-                  {openaiStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Connection successful!</p>}
-                  {openaiStatus === 'invalid' && <p style={{ color: '#c0392b', marginTop: 8, fontSize: '0.9rem' }}>✗ Invalid API key</p>}
-                </div>
-                <div style={{ marginBottom: 24 }}>
-                  <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🤖 OpenAI Model</label>
-                  <select 
-                    value={selectedOpenaiModel}
-                    onChange={(e) => setSelectedOpenaiModel(e.target.value)}
-                  >
-                    {OPENAI_MODELS.map(m => (
-                      <option key={m} value={m}>{m}</option>
-                    ))}
-                  </select>
-                </div>
-              </>
-            )}
-
-            {provider === 'anthropic' && (
-              <>
-                <div style={{ marginBottom: 24 }}>
-                  <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🔑 Anthropic API Key</label>
-                  <div style={{ display: 'flex', gap: 12 }}>
-                    <input 
-                      type="password" 
-                      placeholder="sk-ant-..." 
-                      value={anthropicKey}
-                      onChange={(e) => {
-                        setAnthropicKey(e.target.value);
-                        setAnthropicStatus('idle');
-                      }}
-                    />
-                    <button 
-                      className="btn btn-primary"
-                      onClick={handleTestAnthropic}
-                      disabled={!anthropicKey || anthropicStatus === 'testing'}
-                    >
-                      {anthropicStatus === 'testing' ? 'Testing...' : 'Test Connection'}
-                    </button>
-                  </div>
-                  {anthropicStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Connection successful!</p>}
-                  {anthropicStatus === 'invalid' && <p style={{ color: '#c0392b', marginTop: 8, fontSize: '0.9rem' }}>✗ Invalid API key</p>}
-                </div>
-                <div style={{ marginBottom: 24 }}>
-                  <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🤖 Anthropic Model</label>
-                  <select 
-                    value={selectedAnthropicModel}
-                    onChange={(e) => setSelectedAnthropicModel(e.target.value)}
-                  >
-                    {ANTHROPIC_MODELS.map(m => (
-                      <option key={m} value={m}>{m}</option>
-                    ))}
-                  </select>
-                </div>
-              </>
-            )}
-
-            {provider === 'gemini' && (
-              <>
-                <div style={{ marginBottom: 24 }}>
-                  <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🔑 Gemini API Key</label>
-                  <div style={{ display: 'flex', gap: 12 }}>
-                    <input 
-                      type="password" 
-                      placeholder="AIza..." 
-                      value={geminiKey}
-                      onChange={(e) => {
-                        setGeminiKey(e.target.value);
-                        setGeminiStatus('idle');
-                      }}
-                    />
-                    <button 
-                      className="btn btn-primary"
-                      onClick={handleTestGemini}
-                      disabled={!geminiKey || geminiStatus === 'testing'}
-                    >
-                      {geminiStatus === 'testing' ? 'Testing...' : 'Test Connection'}
-                    </button>
-                  </div>
-                  {geminiStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Connection successful!</p>}
-                  {geminiStatus === 'invalid' && <p style={{ color: '#c0392b', marginTop: 8, fontSize: '0.9rem' }}>✗ Invalid API key</p>}
-                </div>
-                <div style={{ marginBottom: 24 }}>
-                  <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🤖 Gemini Model</label>
-                  <select 
-                    value={selectedGeminiModel}
-                    onChange={(e) => setSelectedGeminiModel(e.target.value)}
-                  >
-                    {GEMINI_MODELS.map(m => (
-                      <option key={m} value={m}>{m}</option>
-                    ))}
-                  </select>
-                </div>
-              </>
-            )}
-
-            {provider === 'ollama' && (
-              <div style={{ marginBottom: 24 }}>
-                <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🤖 Ollama Model</label>
-                <div style={{ display: 'flex', gap: 12, marginBottom: 12 }}>
-                  <input 
-                    type="text" 
-                    value={ollamaModel}
-                    onChange={(e) => {
-                      setOllamaModel(e.target.value);
-                      setOllamaStatus('idle');
-                    }}
-                    placeholder="e.g. llama3"
-                  />
-                  <button 
-                    className="btn btn-primary"
-                    onClick={handleTestOllama}
-                    disabled={ollamaStatus === 'testing'}
-                  >
-                    {ollamaStatus === 'testing' ? 'Testing...' : 'Test Connection'}
-                  </button>
-                </div>
-                {ollamaStatus === 'valid' && <p style={{ color: '#27ae60', marginBottom: 8, fontSize: '0.9rem' }}>✓ Connection successful!</p>}
-                {ollamaStatus === 'invalid' && <p style={{ color: '#c0392b', marginBottom: 8, fontSize: '0.9rem' }}>✗ Could not connect to Ollama</p>}
-                <p style={{ color: 'var(--muted)', fontSize: '0.9rem' }}>Make sure Ollama is running locally (port 11434).</p>
+                <ChevronDown className="chevron" />
               </div>
-            )}
+              <div className="panel-body" style={{ maxHeight: isWorkTrackingOpen ? '2000px' : '0' }}>
+                <p style={{ color: 'var(--muted)', marginBottom: 20, fontSize: '0.95rem' }}>
+                  Configure your Jira and Azure DevOps (ADO) connections so you can fetch requirements, upload test cases, and log bugs directly to either tool.
+                </p>
 
-            <hr style={{ margin: '32px 0', border: 'none', borderTop: '1px solid var(--border)' }} />
-
-            <h2 style={{ marginBottom: 20, color: 'var(--secondary)' }}>Work Tracking Integrations (Jira & Azure DevOps)</h2>
-            <p style={{ color: 'var(--muted)', marginBottom: 24, fontSize: '0.95rem' }}>
-              Configure your Jira and Azure DevOps (ADO) connections so you can fetch requirements, upload test cases, and log bugs directly to either tool.
-            </p>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 24 }}>
-              {/* Jira Settings Card */}
-              <div style={{ padding: 20, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--surface)' }}>
-                <h3 style={{ marginBottom: 16, color: 'var(--secondary)', display: 'flex', alignItems: 'center', gap: 8 }}>
-                  🎯 Atlassian Jira
-                </h3>
-                <div style={{ marginBottom: 16 }}>
-                  <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: '0.9rem' }}>Jira Base URL</label>
-                  <input
-                    type="text"
-                    placeholder="https://your-domain.atlassian.net"
-                    value={jiraUrl}
-                    onChange={(e) => {
-                      setJiraUrl(e.target.value);
-                      localStorage.setItem('jira_url', e.target.value);
-                    }}
-                  />
-                </div>
-                <div>
-                  <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: '0.9rem' }}>Default Project Key</label>
-                  <input
-                    type="text"
-                    placeholder="e.g. PROJ"
-                    value={jiraProjectKey}
-                    onChange={(e) => {
-                      setJiraProjectKey(e.target.value.toUpperCase());
-                      localStorage.setItem('jira_project_key', e.target.value.toUpperCase());
-                    }}
-                  />
-                </div>
-              </div>
-
-              {/* Azure DevOps Settings Card */}
-              <div style={{ padding: 20, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--surface)' }}>
-                <h3 style={{ marginBottom: 16, color: 'var(--secondary)', display: 'flex', alignItems: 'center', gap: 8 }}>
-                  🔷 Azure DevOps (ADO)
-                </h3>
-                <div style={{ marginBottom: 14 }}>
-                  <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: '0.9rem' }}>ADO Organization URL</label>
-                  <input
-                    type="text"
-                    placeholder="https://dev.azure.com/your-org"
-                    value={adoOrgUrl}
-                    onChange={(e) => {
-                      setAdoOrgUrl(e.target.value);
-                      localStorage.setItem('ado_org_url', e.target.value);
-                      setAdoStatus('idle');
-                    }}
-                  />
-                </div>
-                <div style={{ marginBottom: 14 }}>
-                  <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: '0.9rem' }}>ADO Project Name</label>
-                  <input
-                    type="text"
-                    placeholder="e.g. MyProject"
-                    value={adoProject}
-                    onChange={(e) => {
-                      setAdoProject(e.target.value);
-                      localStorage.setItem('ado_project', e.target.value);
-                      setAdoStatus('idle');
-                    }}
-                  />
-                </div>
-                <div style={{ marginBottom: 14 }}>
-                  <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: '0.9rem' }}>Personal Access Token (PAT)</label>
-                  <div style={{ display: 'flex', gap: 10 }}>
-                    <input
-                      type="password"
-                      placeholder="ADO PAT with Work Item read/write"
-                      value={adoPat}
-                      onChange={(e) => {
-                        setAdoPat(e.target.value);
-                        localStorage.setItem('ado_pat', e.target.value);
-                        setAdoStatus('idle');
-                      }}
-                    />
-                    <button
-                      className="btn btn-primary"
-                      onClick={async () => {
-                        if (!adoOrgUrl || !adoPat) return;
-                        setAdoStatus('testing');
-                        setAdoErrorMsg('');
-                        try {
-                          const res = await fetch('http://localhost:3001/api/test-ado', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ orgUrl: adoOrgUrl, project: adoProject, pat: adoPat })
-                          });
-                          const data = await res.json();
-                          if (res.ok && data.success) {
-                            setAdoStatus('valid');
-                          } else {
-                            setAdoStatus('invalid');
-                            setAdoErrorMsg(data.message || 'Connection failed');
-                          }
-                        } catch (err: any) {
-                          setAdoStatus('invalid');
-                          setAdoErrorMsg(err?.message || 'Connection failed');
-                        }
-                      }}
-                      disabled={!adoOrgUrl || !adoPat || adoStatus === 'testing'}
-                    >
-                      {adoStatus === 'testing' ? 'Testing...' : 'Test ADO'}
-                    </button>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 24 }}>
+                  {/* Jira Settings Card */}
+                  <div style={{ padding: 20, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--surface)' }}>
+                    <h3 style={{ marginBottom: 16, color: 'var(--secondary)', display: 'flex', alignItems: 'center', gap: 8 }}>
+                      🎯 Atlassian Jira
+                    </h3>
+                    <div style={{ marginBottom: 14 }}>
+                      <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: '0.9rem' }}>Jira Base URL</label>
+                      <input
+                        type="text"
+                        placeholder="https://your-domain.atlassian.net"
+                        value={jiraUrl}
+                        onChange={(e) => {
+                          let val = e.target.value.trim();
+                          try {
+                            if (val.includes('.atlassian.net')) {
+                              const match = val.match(/https?:\/\/[^\/]+\.atlassian\.net/i);
+                              if (match) val = match[0];
+                            }
+                            const projectMatch = e.target.value.match(/\/projects\/([A-Za-z0-9_-]+)/i);
+                            if (projectMatch && (!jiraProjectKey || jiraProjectKey === 'PROJ')) {
+                              setJiraProjectKey(projectMatch[1].toUpperCase());
+                              localStorage.setItem('jira_project_key', projectMatch[1].toUpperCase());
+                            }
+                          } catch {}
+                          setJiraUrl(val);
+                          localStorage.setItem('jira_url', val);
+                          setJiraStatus('idle');
+                        }}
+                      />
+                      <p style={{ color: 'var(--muted)', fontSize: '0.8rem', marginTop: 4, marginBottom: 0 }}>
+                        Domain only, e.g. https://your-domain.atlassian.net (without /jira/software/...)
+                      </p>
+                    </div>
+                    <div style={{ marginBottom: 14 }}>
+                      <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: '0.9rem' }}>Default Project Key</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. PROJ"
+                        value={jiraProjectKey}
+                        onChange={(e) => {
+                          setJiraProjectKey(e.target.value.toUpperCase());
+                          localStorage.setItem('jira_project_key', e.target.value.toUpperCase());
+                          setJiraStatus('idle');
+                        }}
+                      />
+                    </div>
+                    <div style={{ marginBottom: 14 }}>
+                      <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: '0.9rem' }}>Jira Email / Username</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. aitestorch@your-domain.com"
+                        value={jiraUsername}
+                        onChange={(e) => {
+                          setJiraUsername(e.target.value);
+                          localStorage.setItem('jira_username', e.target.value);
+                          setJiraStatus('idle');
+                        }}
+                      />
+                      <p style={{ color: 'var(--muted)', fontSize: '0.8rem', marginTop: 4, marginBottom: 0 }}>
+                        Enter the login email or account username associated with your Atlassian Jira instance.
+                      </p>
+                    </div>
+                    <div style={{ marginBottom: 14 }}>
+                      <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: '0.9rem' }}>API Token</label>
+                      <div style={{ display: 'flex', gap: 10 }}>
+                        <input
+                          type="password"
+                          placeholder="Atlassian API Token"
+                          value={jiraToken}
+                          onChange={(e) => {
+                            setJiraToken(e.target.value);
+                            localStorage.setItem('jira_token', e.target.value);
+                            setJiraStatus('idle');
+                          }}
+                        />
+                        <button
+                          className="btn btn-primary"
+                          onClick={async () => {
+                            if (!jiraUrl || !jiraUsername || !jiraToken) return;
+                            setJiraStatus('testing');
+                            setJiraErrorMsg('');
+                            try {
+                              const res = await fetch('http://localhost:3001/api/test-jira', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ url: jiraUrl, username: jiraUsername, token: jiraToken })
+                              });
+                              const data = await res.json();
+                              if (res.ok && data.success) {
+                                setJiraStatus('valid');
+                                setJiraErrorMsg(data.message || 'Jira connection successful!');
+                              } else {
+                                setJiraStatus('invalid');
+                                setJiraErrorMsg(data.message || 'Connection failed');
+                              }
+                            } catch (err: any) {
+                              setJiraStatus('invalid');
+                              setJiraErrorMsg(err?.message || 'Connection failed');
+                            }
+                          }}
+                          disabled={!jiraUrl || !jiraUsername || !jiraToken || jiraStatus === 'testing'}
+                        >
+                          {jiraStatus === 'testing' ? 'Testing...' : 'Test Jira'}
+                        </button>
+                      </div>
+                      {jiraStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 6, fontSize: '0.85rem' }}>✓ {jiraErrorMsg || 'Jira connection successful!'}</p>}
+                      {jiraStatus === 'invalid' && <p style={{ color: '#c0392b', marginTop: 6, fontSize: '0.85rem' }}>✗ {jiraErrorMsg || 'Connection failed. Check URL, Email, and API Token.'}</p>}
+                    </div>
                   </div>
-                  {adoStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 6, fontSize: '0.85rem' }}>✓ ADO connection successful!</p>}
-                  {adoStatus === 'invalid' && <p style={{ color: '#c0392b', marginTop: 6, fontSize: '0.85rem' }}>✗ {adoErrorMsg || 'Connection failed. Check Org URL, Project, and PAT.'}</p>}
+
+                  {/* Azure DevOps Settings Card */}
+                  <div style={{ padding: 20, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--surface)' }}>
+                    <h3 style={{ marginBottom: 16, color: 'var(--secondary)', display: 'flex', alignItems: 'center', gap: 8 }}>
+                      🔷 Azure DevOps (ADO)
+                    </h3>
+                    <div style={{ marginBottom: 14 }}>
+                      <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: '0.9rem' }}>ADO Organization URL</label>
+                      <input
+                        type="text"
+                        placeholder="https://dev.azure.com/your-org"
+                        value={adoOrgUrl}
+                        onChange={(e) => {
+                          setAdoOrgUrl(e.target.value);
+                          localStorage.setItem('ado_org_url', e.target.value);
+                          setAdoStatus('idle');
+                        }}
+                      />
+                    </div>
+                    <div style={{ marginBottom: 14 }}>
+                      <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: '0.9rem' }}>ADO Project Name</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. MyProject"
+                        value={adoProject}
+                        onChange={(e) => {
+                          setAdoProject(e.target.value);
+                          localStorage.setItem('ado_project', e.target.value);
+                          setAdoStatus('idle');
+                        }}
+                      />
+                    </div>
+                    <div style={{ marginBottom: 14 }}>
+                      <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: '0.9rem' }}>Personal Access Token (PAT)</label>
+                      <div style={{ display: 'flex', gap: 10 }}>
+                        <input
+                          type="password"
+                          placeholder="ADO PAT with Work Item read/write"
+                          value={adoPat}
+                          onChange={(e) => {
+                            setAdoPat(e.target.value);
+                            localStorage.setItem('ado_pat', e.target.value);
+                            setAdoStatus('idle');
+                          }}
+                        />
+                        <button
+                          className="btn btn-primary"
+                          onClick={async () => {
+                            if (!adoOrgUrl || !adoPat) return;
+                            setAdoStatus('testing');
+                            setAdoErrorMsg('');
+                            try {
+                              const res = await fetch('http://localhost:3001/api/test-ado', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ orgUrl: adoOrgUrl, project: adoProject, pat: adoPat })
+                              });
+                              const data = await res.json();
+                              if (res.ok && data.success) {
+                                setAdoStatus('valid');
+                              } else {
+                                setAdoStatus('invalid');
+                                setAdoErrorMsg(data.message || 'Connection failed');
+                              }
+                            } catch (err: any) {
+                              setAdoStatus('invalid');
+                              setAdoErrorMsg(err?.message || 'Connection failed');
+                            }
+                          }}
+                          disabled={!adoOrgUrl || !adoPat || adoStatus === 'testing'}
+                        >
+                          {adoStatus === 'testing' ? 'Testing...' : 'Test ADO'}
+                        </button>
+                      </div>
+                      {adoStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 6, fontSize: '0.85rem' }}>✓ ADO connection successful!</p>}
+                      {adoStatus === 'invalid' && <p style={{ color: '#c0392b', marginTop: 6, fontSize: '0.85rem' }}>✗ {adoErrorMsg || 'Connection failed. Check Org URL, Project, and PAT.'}</p>}
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1381,6 +1648,24 @@ export default function App() {
             testCases={testCases} 
             results={executionResults}
             onStatusChange={(id, status) => setExecutionResults(prev => ({ ...prev, [id]: status }))}
+            onUpdateTestCase={handleUpdateTestCase}
+            onResetAll={() => {
+              const reset: Record<string, any> = {};
+              testCases.forEach(tc => { reset[tc.id] = 'Not Started'; });
+              setExecutionResults(reset);
+              setTestCases(prev => prev.map(tc => ({ ...tc, actualResult: '' })));
+              localStorage.setItem('execution_results', JSON.stringify(reset));
+            }}
+            targetUrl={automationTargetUrl}
+            onTargetUrlChange={setAutomationTargetUrl}
+            validCredentials={validCredentials}
+            onValidCredentialsChange={setValidCredentials}
+            testDataMap={testDataMap}
+            onTestDataChange={handleTestDataChange}
+            fileNamesMap={fileNamesMap}
+            onFileUpload={handleAutomationFileUpload}
+            uploadingKey={uploadingKey}
+            onGoToCreateCases={() => setActiveMenu('cases')}
           />
         ) : activeMenu === 'bugs' ? (
           <BugPanel 
@@ -1389,6 +1674,8 @@ export default function App() {
             projectKey={jiraProjectKey}
             onJiraUrlChange={setJiraUrl}
             onProjectKeyChange={setJiraProjectKey}
+            jiraUsername={jiraUsername}
+            jiraToken={jiraToken}
             adoOrgUrl={adoOrgUrl}
             adoProject={adoProject}
             adoPat={adoPat}
@@ -1402,140 +1689,166 @@ export default function App() {
         ) : (
           <>
             <div className="accordion">
-          {/* Panel 1 */}
-          <div className={`panel ${activePanel === 'file' ? 'expanded' : ''}`}>
-            <div className="panel-header" onClick={() => togglePanel('file')}>
-              <div className="panel-title">
-                <UploadCloud className="panel-icon" /> 
-                Upload File or Enter Jira / ADO Story ID
-              </div>
-              <ChevronDown className="chevron" />
-            </div>
-            <div className="panel-body">
-              <div style={{ display: 'flex', gap: 24 }}>
-                <div style={{ flex: 1 }}>
-                  <div className="form-group">
-                    <label className="form-label" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      Jira Story ID / Azure DevOps Work Item ID
-                      {jiraFetchStatus === 'fetching' && (
-                        <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--primary)', fontWeight: 500 }}>
-                          <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> Fetching details...
-                        </span>
-                      )}
-                      {jiraFetchStatus === 'success' && (
-                        <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: '#27ae60', fontWeight: 500 }}>
-                          <CheckCircle2 size={13} /> {jiraStoryPreview?.source === 'ado' ? 'ADO Work Item loaded' : 'Jira Story loaded'}
-                        </span>
-                      )}
-                      {jiraFetchStatus === 'error' && (
-                        <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: '#e74c3c', fontWeight: 500 }}>
-                          <XCircle size={13} /> {jiraFetchError}
-                        </span>
-                      )}
-                    </label>
-                    <input 
-                      type="text" 
-                      className="jira-input"
-                      placeholder="e.g. PROJ-123, #12345, or paste Jira/ADO URL" 
-                      value={storyId}
-                      onChange={(e) => handleStoryIdChange(e.target.value)}
-                      onBlur={handleStoryIdBlur}
-                      onKeyDown={(e) => { if (e.key === 'Enter') { (e.target as HTMLInputElement).blur(); } }}
-                    />
-                    {jiraStoryPreview && (
-                      <div style={{
-                        marginTop: 10,
-                        padding: '10px 14px',
-                        background: jiraStoryPreview.source === 'ado' ? 'rgba(0, 120, 212, 0.08)' : 'rgba(75, 108, 183, 0.06)',
-                        border: `1px solid ${jiraStoryPreview.source === 'ado' ? 'rgba(0, 120, 212, 0.3)' : 'rgba(75, 108, 183, 0.2)'}`,
-                        borderRadius: 8,
-                        fontSize: 13,
-                        color: 'var(--secondary)',
-                        lineHeight: 1.6,
-                        whiteSpace: 'pre-wrap',
-                        maxHeight: 140,
-                        overflowY: 'auto'
-                      }}>
-                        <strong style={{ color: jiraStoryPreview.source === 'ado' ? '#0078d4' : 'var(--primary)' }}>
-                          {jiraStoryPreview.key}
-                        </strong>
-                        <br />
-                        {jiraStoryPreview.details}
-                      </div>
+              {/* Section 1: Enter JIRA/ADO URL */}
+              <div className={`panel ${isJiraAdoOpen ? 'expanded' : ''}`}>
+                  <div className="panel-header" onClick={() => setIsJiraAdoOpen(prev => !prev)}>
+                    <div className="panel-title">
+                      <Link2 className="panel-icon" />
+                      Enter JIRA/ADO URL
+                    </div>
+                    <ChevronDown className="chevron" />
+                  </div>
+                  <div className="panel-body" style={{ maxHeight: isJiraAdoOpen ? '1600px' : '0' }}>
+                    {activeMenu === 'cases' ? (
+                      <BoardUrlImporter
+                        adoOrgUrl={adoOrgUrl}
+                        adoProject={adoProject}
+                        adoPat={adoPat}
+                        jiraUrl={jiraUrl}
+                        jiraUsername={jiraUsername}
+                        jiraToken={jiraToken}
+                        provider={provider}
+                        model={getActiveLlmConfig().model}
+                        apiKey={getActiveLlmConfig().apiKey}
+                        endpoint={getActiveLlmConfig().endpoint}
+                        onBatchComplete={handleBoardBatchComplete}
+                        onStatusMessage={(msg) => setMessage(msg)}
+                      />
+                    ) : (
+                      <>
+                        <div className="form-group">
+                          <label className="form-label" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            Jira Story ID / Azure DevOps Work Item URL
+                            {jiraFetchStatus === 'fetching' && (
+                              <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--primary)', fontWeight: 500 }}>
+                                <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> Fetching details...
+                              </span>
+                            )}
+                            {jiraFetchStatus === 'success' && (
+                              <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: '#27ae60', fontWeight: 500 }}>
+                                <CheckCircle2 size={13} /> {jiraStoryPreview?.source === 'ado' ? 'ADO Work Item loaded' : 'Jira Story loaded'}
+                              </span>
+                            )}
+                            {jiraFetchStatus === 'error' && (
+                              <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: '#e74c3c', fontWeight: 500 }}>
+                                <XCircle size={13} /> {jiraFetchError}
+                              </span>
+                            )}
+                          </label>
+                          <input
+                            type="text"
+                            className="jira-input"
+                            placeholder="e.g. PROJ-123, #12345, or paste Jira/ADO URL"
+                            value={storyId}
+                            onChange={(e) => handleStoryIdChange(e.target.value)}
+                            onBlur={handleStoryIdBlur}
+                            onKeyDown={(e) => { if (e.key === 'Enter') { (e.target as HTMLInputElement).blur(); } }}
+                          />
+                          {jiraStoryPreview && (
+                            <div style={{
+                              marginTop: 10,
+                              padding: '10px 14px',
+                              background: jiraStoryPreview.source === 'ado' ? 'rgba(0, 120, 212, 0.08)' : 'rgba(75, 108, 183, 0.06)',
+                              border: `1px solid ${jiraStoryPreview.source === 'ado' ? 'rgba(0, 120, 212, 0.3)' : 'rgba(75, 108, 183, 0.2)'}`,
+                              borderRadius: 8,
+                              fontSize: 13,
+                              color: 'var(--secondary)',
+                              lineHeight: 1.6,
+                              whiteSpace: 'pre-wrap',
+                              maxHeight: 140,
+                              overflowY: 'auto'
+                            }}>
+                              <strong style={{ color: jiraStoryPreview.source === 'ado' ? '#0078d4' : 'var(--primary)' }}>
+                                {jiraStoryPreview.key}
+                              </strong>
+                              <br />
+                              {jiraStoryPreview.details}
+                            </div>
+                          )}
+                        </div>
+                        <div style={{ marginTop: 16, textAlign: 'right' }}>
+                          <button
+                            className="btn btn-primary"
+                            onClick={() => handleGenerate('story')}
+                            disabled={loading || !storyId.trim()}
+                          >
+                            {loading ? <div className="spinner" /> : <><Play size={18} /> Generate</>}
+                          </button>
+                        </div>
+                      </>
                     )}
                   </div>
                 </div>
-                <div style={{ flex: 1 }}>
-                  <div className="form-group">
-                    <label className="form-label">Upload SRS / Requirement File</label>
-                    <div className="drag-drop-zone">
-                      <input 
-                        type="file" 
-                        accept=".pdf,.docx,.txt" 
-                        style={{ display: 'none' }} 
-                        id="file-upload" 
-                        onChange={(e) => setUploadedFile(e.target.files?.[0] || null)}
-                      />
-                      <label htmlFor="file-upload" style={{ cursor: 'pointer', display: 'flex', flexDirection: 'column', alignItems: 'center', width: '100%' }}>
-                        <UploadCloud className="drag-drop-icon" />
-                        <p style={{ color: 'var(--muted)', fontWeight: 500 }}>
-                          {uploadedFile ? uploadedFile.name : 'Drop file here or click to browse'}
-                        </p>
-                        <p style={{ color: '#aaa', fontSize: 12, marginTop: 4 }}>Supports .pdf, .docx, .txt</p>
-                      </label>
+
+                {/* Section 2: Upload File */}
+                <div className={`panel ${isUploadOpen ? 'expanded' : ''}`}>
+                  <div className="panel-header" onClick={() => setIsUploadOpen(prev => !prev)}>
+                    <div className="panel-title">
+                      <UploadCloud className="panel-icon" />
+                      Upload File
                     </div>
+                    <ChevronDown className="chevron" />
+                  </div>
+                  <div className="panel-body" style={{ maxHeight: isUploadOpen ? '1600px' : '0' }}>
+                    <MultiFileImporter
+                      mode={activeMenu === 'plan' ? 'plan' : 'cases'}
+                      provider={provider}
+                      model={getActiveLlmConfig().model}
+                      apiKey={getActiveLlmConfig().apiKey}
+                      endpoint={getActiveLlmConfig().endpoint}
+                      onCasesGenerated={handleBoardBatchComplete}
+                      onPlanGenerated={handleFilePlanGenerated}
+                      onStatusMessage={(msg) => setMessage(msg)}
+                    />
+                  </div>
+                </div>
+
+              {/* Section 3: Enter Instructions */}
+              <div className={`panel ${isInstructionsOpen ? 'expanded' : ''}`}>
+                <div className="panel-header" onClick={() => setIsInstructionsOpen(prev => !prev)}>
+                  <div className="panel-title">
+                    <FileText className="panel-icon" />
+                    Enter Instructions
+                  </div>
+                  <ChevronDown className="chevron" />
+                </div>
+                <div className="panel-body">
+                  <div className="form-group">
+                    <label className="form-label">Test Case Requirements</label>
+                    <textarea
+                      placeholder="Describe the feature or specific scenarios you want to generate test cases for..."
+                      value={instructions}
+                      onChange={(e) => setInstructions(e.target.value)}
+                    />
+                  </div>
+                  <div style={{ marginTop: 16, textAlign: 'right' }}>
+                    <button
+                      className="btn btn-primary"
+                      onClick={() => handleGenerate('instructions')}
+                      disabled={loading || !instructions.trim()}
+                    >
+                      {loading ? <div className="spinner" /> : <><Play size={18} /> Generate</>}
+                    </button>
                   </div>
                 </div>
               </div>
-              <div style={{ marginTop: 16, textAlign: 'right' }}>
-                <button 
-                  className="btn btn-primary" 
-                  onClick={() => handleGenerate('story')}
-                  disabled={loading}
-                >
-                  {loading ? <div className="spinner" /> : <><Play size={18} /> Generate</>}
-                </button>
-              </div>
             </div>
-          </div>
-
-          {/* Panel 2 */}
-          <div className={`panel ${activePanel === 'instructions' ? 'expanded' : ''}`}>
-            <div className="panel-header" onClick={() => togglePanel('instructions')}>
-              <div className="panel-title">
-                <FileText className="panel-icon" /> 
-                Enter Instructions
-              </div>
-              <ChevronDown className="chevron" />
-            </div>
-            <div className="panel-body">
-              <div className="form-group">
-                <label className="form-label">Test Case Requirements</label>
-                <textarea 
-                  placeholder="Describe the feature or specific scenarios you want to generate test cases for..."
-                  value={instructions}
-                  onChange={(e) => setInstructions(e.target.value)}
-                />
-              </div>
-              <div style={{ marginTop: 16, textAlign: 'right' }}>
-                <button 
-                  className="btn btn-primary" 
-                  onClick={() => handleGenerate('instructions')}
-                  disabled={loading}
-                >
-                  {loading ? <div className="spinner" /> : <><Play size={18} /> Generate</>}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
 
         {/* Results */}
         {(testCases.length > 0 || testPlanContent) && (
           <div className="results-card">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
               <h2 style={{ fontSize: '1.25rem', color: 'var(--secondary)' }}>Generated {activeMenu === 'plan' ? 'Test Plan' : `Test Cases (${testCases.length})`}</h2>
-              <div style={{ display: 'flex', gap: 12 }}>
+              <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                {activeMenu === 'cases' && testCases.length > 0 && (
+                  <button
+                    className="btn btn-secondary"
+                    onClick={() => setActiveMenu('execute')}
+                    style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+                  >
+                    Proceed to Execute <ArrowRight size={16} />
+                  </button>
+                )}
                 <button 
                   className="btn btn-primary" 
                   onClick={handleDownload}
@@ -1549,9 +1862,96 @@ export default function App() {
                 <ReactMarkdown>{testPlanContent}</ReactMarkdown>
               </div>
             ) : (
-              <div className="table-wrapper">
-                <TestCaseTable testCases={testCases} />
-              </div>
+              <>
+                {/* Test Environment & Remembered Valid Credentials Bar */}
+                <div style={{
+                  marginTop: 16,
+                  marginBottom: 20,
+                  padding: '14px 18px',
+                  borderRadius: 10,
+                  border: '1px solid var(--border)',
+                  background: 'rgba(75, 108, 183, 0.05)'
+                }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, fontSize: '0.92rem', color: 'var(--secondary)' }}>
+                      <KeyRound size={16} color="var(--primary)" />
+                      Test Environment &amp; Valid Credentials
+                      <span style={{ fontWeight: 400, fontSize: '0.78rem', color: 'var(--muted)' }}>
+                        (Auto-remembered and passed to Execute Test Cases)
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => applyValidCredentialsToCases(validCredentials)}
+                      disabled={!validCredentials.username && !validCredentials.password}
+                      style={{ fontSize: '0.78rem', padding: '5px 10px' }}
+                      title="Fill valid username & password into positive login test cases below"
+                    >
+                      Apply to Login Test Cases
+                    </button>
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr 1fr', gap: 12 }}>
+                    <div>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: '0.78rem', fontWeight: 600, color: 'var(--secondary)', marginBottom: 4 }}>
+                        <Globe size={13} color="var(--primary)" /> Target App URL
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="https://your-app-url.com"
+                        value={automationTargetUrl}
+                        onChange={(e) => setAutomationTargetUrl(e.target.value)}
+                        style={{ padding: '7px 10px', fontSize: '0.84rem' }}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 600, color: 'var(--secondary)', marginBottom: 4 }}>
+                        Valid Username / Email
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="e.g. error_user"
+                        value={validCredentials.username}
+                        onChange={(e) => setValidCredentials(prev => ({ ...prev, username: e.target.value }))}
+                        style={{ padding: '7px 10px', fontSize: '0.84rem' }}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 600, color: 'var(--secondary)', marginBottom: 4 }}>
+                        Valid Password
+                      </label>
+                      <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                        <input
+                          type={showValidPassword ? 'text' : 'password'}
+                          placeholder="e.g. secret_sauce"
+                          value={validCredentials.password}
+                          onChange={(e) => setValidCredentials(prev => ({ ...prev, password: e.target.value }))}
+                          style={{ padding: '7px 30px 7px 10px', fontSize: '0.84rem', width: '100%' }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowValidPassword(prev => !prev)}
+                          style={{ position: 'absolute', right: 7, background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--muted)', display: 'flex', alignItems: 'center', padding: 2 }}
+                          title={showValidPassword ? 'Hide password' : 'Show password'}
+                        >
+                          {showValidPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="table-wrapper">
+                  <TestCaseTable
+                    testCases={testCases}
+                    testDataMap={testDataMap}
+                    onTestDataChange={handleTestDataChange}
+                    fileNamesMap={fileNamesMap}
+                    onFileUpload={handleAutomationFileUpload}
+                    uploadingKey={uploadingKey}
+                  />
+                </div>
+              </>
             )}
           </div>
         )}

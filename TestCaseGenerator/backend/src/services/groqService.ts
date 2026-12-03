@@ -1,13 +1,18 @@
 import { TestCase } from '../types/testCase';
 import { parseTestCases } from '../utils/parser';
-import { buildEnhancedPrompt, buildEnhancedPlanPrompt } from '../utils/prompt';
+import { buildEnhancedPrompt, buildStrictGroundedPrompt, buildEnhancedPlanPrompt } from '../utils/prompt';
 
 const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
 
 // Using centralized prompts from ../utils/prompt
 
-function buildMessages(requirement: string, type: 'cases' | 'plan') {
-  let systemContent = type === 'plan' ? buildEnhancedPlanPrompt(requirement) : buildEnhancedPrompt(requirement);
+function buildMessages(requirement: string, type: 'cases' | 'plan', strictMode = false, storyCategory?: string) {
+  let systemContent =
+    type === 'plan'
+      ? buildEnhancedPlanPrompt(requirement)
+      : strictMode
+      ? buildStrictGroundedPrompt(requirement, storyCategory)
+      : buildEnhancedPrompt(requirement);
   let userPrompt = '';
 
   // Try to extract Feature/Jira ID to personalize the TASK in the system prompt
@@ -88,9 +93,11 @@ export async function generateWithGroq(
   requirement: string,
   model: string,
   apiKey: string,
-  generateType: 'plan' | 'cases' = 'cases'
+  generateType: 'plan' | 'cases' = 'cases',
+  strictMode = false,
+  storyCategory?: string
 ): Promise<any> {
-  const messages = buildMessages(requirement, generateType);
+  const messages = buildMessages(requirement, generateType, strictMode, storyCategory);
   const targetModel = model || 'openai/gpt-oss-120b';
 
   console.log(`[Groq] Starting generation with model: ${targetModel}`);

@@ -5,20 +5,122 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 
-// ─── Read Jira credentials from mcp_config.json ──────────────────────────────
-function getJiraConfig(): { url: string; username: string; token: string } | null {
+// ─── Read Jira credentials from parameters, environment, or mcp_config.json ────
+export interface JiraConfig {
+  url: string;
+  username: string;
+  token: string;
+}
+
+/** Sanitize Jira Base URL to origin only (e.g. https://domain.atlassian.net) */
+export function sanitizeJiraUrl(rawUrl: string): string {
+  if (!rawUrl) return '';
+  try {
+    let clean = rawUrl.trim();
+    if (!clean.startsWith('http://') && !clean.startsWith('https://')) {
+      clean = 'https://' + clean;
+    }
+    const parsed = new URL(clean);
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return rawUrl.trim().replace(/\/+$/, '');
+  }
+}
+
+export function getJiraConfig(override?: Partial<JiraConfig>): JiraConfig | null {
+  if (override?.url && override?.username && override?.token) {
+    return {
+      url: sanitizeJiraUrl(override.url),
+      username: override.username.trim(),
+      token: override.token.trim()
+    };
+  }
+
+  // Check process.env
+  if (process.env.JIRA_URL && process.env.JIRA_USERNAME && process.env.JIRA_API_TOKEN) {
+    return {
+      url: sanitizeJiraUrl(process.env.JIRA_URL),
+      username: process.env.JIRA_USERNAME.trim(),
+      token: process.env.JIRA_API_TOKEN.trim()
+    };
+  }
+
+  // Check mcp_config.json
   try {
     const configPath = path.join(os.homedir(), '.gemini', 'antigravity', 'mcp_config.json');
-    if (!fs.existsSync(configPath)) return null;
-    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    const env = config?.mcpServers?.['mcp-atlassian']?.env;
-    if (env?.JIRA_URL && env?.JIRA_USERNAME && env?.JIRA_API_TOKEN) {
-      return { url: env.JIRA_URL, username: env.JIRA_USERNAME, token: env.JIRA_API_TOKEN };
+    if (fs.existsSync(configPath)) {
+      const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      const env = config?.mcpServers?.['mcp-atlassian']?.env;
+      if (env?.JIRA_URL && env?.JIRA_USERNAME && env?.JIRA_API_TOKEN) {
+        return {
+          url: sanitizeJiraUrl(env.JIRA_URL),
+          username: env.JIRA_USERNAME.trim(),
+          token: env.JIRA_API_TOKEN.trim()
+        };
+      }
     }
   } catch (e) {
     console.error('[Jira] Failed to read mcp_config.json:', e);
   }
   return null;
+}
+
+/** Test Jira Connection via REST API */
+export async function testJiraConnection(config: JiraConfig): Promise<{ success: boolean; message?: string }> {
+  try {
+    const url = sanitizeJiraUrl(config.url);
+    if (!url) return { success: false, message: 'Jira Base URL is required' };
+    if (!config.username) return { success: false, message: 'Jira Email is required' };
+    if (!config.token) return { success: false, message: 'Jira API Token is required' };
+
+    const username = config.username.trim();
+    const token = config.token.trim();
+
+    const auth = Buffer.from(`${username}:${token}`).toString('base64');
+    const endpoint = `${url}/rest/api/3/myself`;
+
+    console.log(`[Jira] Testing connection to: ${endpoint} for: ${username}`);
+    const response = await fetch(endpoint, {
+      headers: {
+        'Authorization': `Basic ${auth}`,
+        'Accept': 'application/json'
+      }
+    });
+
+    const text = await response.text();
+    let data: any;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      if (text.toLowerCase().includes('<!doctype') || text.toLowerCase().includes('<html')) {
+        return {
+          success: false,
+          message: `Received an HTML page instead of API response from ${url}. Ensure Jira Base URL is just the domain (e.g. https://aitestorch.atlassian.net)`
+        };
+      }
+      return { success: false, message: `Invalid response from Jira: ${text.slice(0, 100)}` };
+    }
+
+    if (!response.ok) {
+      if (response.status === 401) {
+        return {
+          success: false,
+          message: 'Authentication failed (401 Unauthorized). Please check your Email/Username and API Token (Jira Cloud requires your full login email address, e.g. name@domain.com).'
+        };
+      }
+      return {
+        success: false,
+        message: data?.errorMessages?.[0] || data?.message || `Jira error (${response.status})`
+      };
+    }
+
+    return {
+      success: true,
+      message: `Connected as ${data.displayName || data.emailAddress || username}!`
+    };
+  } catch (err: any) {
+    return { success: false, message: err?.message || 'Connection failed' };
+  }
 }
 
 /** Recursively extract plain text from Atlassian Document Format (ADF) nodes */
@@ -46,9 +148,9 @@ function extractAdfText(node: any): string {
 }
 
 /** Fetch Jira story details directly via REST API (no MCP subprocess) */
-export async function fetchJiraStory(issueKey: string): Promise<string> {
-  const jira = getJiraConfig();
-  if (!jira) throw new Error('Jira credentials not found in mcp_config.json');
+export async function fetchJiraStory(issueKey: string, overrideConfig?: Partial<JiraConfig>): Promise<string> {
+  const jira = getJiraConfig(overrideConfig);
+  if (!jira) throw new Error('Jira credentials not configured. Please enter your Jira URL, Email, and API Token in Settings.');
 
   const auth = Buffer.from(`${jira.username}:${jira.token}`).toString('base64');
   const url = `${jira.url}/rest/api/3/issue/${issueKey}`;
@@ -62,12 +164,28 @@ export async function fetchJiraStory(issueKey: string): Promise<string> {
     },
   });
 
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Jira API error ${response.status}: ${errText.slice(0, 200)}`);
+  const text = await response.text();
+  let data: any;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    if (text.toLowerCase().includes('<!doctype') || text.toLowerCase().includes('<html')) {
+      throw new Error(`Jira returned an HTML page. Please verify your Jira Base URL is just your domain (e.g. https://aitestorch.atlassian.net)`);
+    }
+    throw new Error(`Invalid response from Jira: ${text.slice(0, 120)}`);
   }
 
-  const data: any = await response.json();
+  if (!response.ok) {
+    if (response.status === 401) {
+      throw new Error('Jira authentication failed (401 Unauthorized). Please check your Email and API Token in Settings.');
+    }
+    if (response.status === 404) {
+      throw new Error(`Issue ${issueKey} not found in Jira.`);
+    }
+    const errMsg = data?.errorMessages?.[0] || data?.message || `Jira API error ${response.status}`;
+    throw new Error(errMsg);
+  }
+
   const fields = data.fields || {};
   const summary = fields.summary || 'Not specified';
 
@@ -199,31 +317,58 @@ export async function uploadTestCaseToJira(testCase: any, storyId?: string) {
   return result;
 }
 
-export async function createJiraBug(params: any) {
-  const client = await getMcpClient();
-  
-  console.log(`[Jira] Attempting to create bug in project: ${params.projectKey}`);
-  
-  try {
-    const result = await client.callTool({
-      name: "jira_create_issue",
-      arguments: {
-        project_key: params.projectKey || "PROJ",
-        summary: params.summary || "Bug found during testing",
-        issue_type: "Bug",
-        description: params.description || "",
-        additional_fields: JSON.stringify({
-          priority: { name: params.priority || "Medium" }
-        })
-      }
-    });
+export async function createJiraBug(params: any, overrideConfig?: Partial<JiraConfig>) {
+  const jira = getJiraConfig(overrideConfig);
+  if (!jira) throw new Error('Jira credentials not configured. Please enter your Jira URL, Email, and API Token in Settings.');
 
-    console.log('[Jira] Bug created successfully:', result);
-    return result;
-  } catch (error: any) {
-    console.error('[Jira] Bug creation failed. Error details:', error);
-    throw error;
+  const auth = Buffer.from(`${jira.username}:${jira.token}`).toString('base64');
+  const url = `${jira.url}/rest/api/3/issue`;
+
+  console.log(`[Jira] Attempting to create bug in project: ${params.projectKey} at ${url}`);
+
+  const issueData = {
+    fields: {
+      project: { key: params.projectKey || "PROJ" },
+      summary: params.summary || "Bug found during testing",
+      issuetype: { name: "Bug" },
+      description: {
+        type: "doc",
+        version: 1,
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "text",
+                text: params.description || ""
+              }
+            ]
+          }
+        ]
+      },
+      priority: { name: params.priority || "Medium" }
+    }
+  };
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Basic ${auth}`,
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
+    },
+    body: JSON.stringify(issueData)
+  });
+
+  if (!response.ok) {
+    const errText = await response.text();
+    console.error('[Jira] Bug creation failed:', response.status, errText);
+    throw new Error(`Jira API error ${response.status}: ${errText.slice(0, 200)}`);
   }
+
+  const result = await response.json();
+  console.log('[Jira] Bug created successfully:', result);
+  return result;
 }
 
 

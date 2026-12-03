@@ -85,34 +85,75 @@ export function chunkText(text: string, chunkSize = 500, overlap = 100): string[
   return chunks;
 }
 
-/** Token-level BM25-like scoring for local retrieval without heavy native C++ dependencies */
+/**
+ * Enhanced similarity scoring:
+ * - Exact full phrase matching (high priority boost)
+ * - Exact sub-phrase / token sequence matching
+ * - Token overlap with length and frequency weighting
+ * - Density & closeness bonus
+ */
 function scoreSimilarity(query: string, text: string): number {
-  const tokenize = (s: string) =>
-    s.toLowerCase()
-      .replace(/[^a-z0-9\s]/g, ' ')
+  if (!query || !text) return 0;
+  
+  const cleanQ = query.trim().toLowerCase();
+  const cleanT = text.toLowerCase();
+
+  let score = 0;
+
+  // 1. Exact full phrase match gets massive boost
+  if (cleanT.includes(cleanQ)) {
+    score += 50.0;
+  }
+
+  // 2. Tokenize keeping numbers and alphanumeric terms like '25-dec-26', '25', 'dec', '26'
+  const tokenize = (s: string) => {
+    const rawTokens = s.toLowerCase()
+      .replace(/[^a-z0-9\-\/]/g, ' ')
       .split(/\s+/)
-      .filter(w => w.length > 2);
+      .filter(w => w.length >= 2);
+    
+    // Also decompose hyphenated / slashed dates like '25-dec-26' into individual components
+    const expanded = new Set<string>();
+    for (const t of rawTokens) {
+      expanded.add(t);
+      if (t.includes('-') || t.includes('/')) {
+        t.split(/[\-\/]/).forEach(part => {
+          if (part.length >= 1) expanded.add(part);
+        });
+      }
+    }
+    return Array.from(expanded);
+  };
 
-  const queryTokens = tokenize(query);
-  if (!queryTokens.length) return 0;
+  const queryTokens = tokenize(cleanQ);
+  if (!queryTokens.length) return score;
 
-  const textTokens = tokenize(text);
+  const textTokens = tokenize(cleanT);
   const textFreq: Record<string, number> = {};
   for (const t of textTokens) {
     textFreq[t] = (textFreq[t] || 0) + 1;
   }
 
-  let score = 0;
+  let matchedTokens = 0;
   for (const q of queryTokens) {
     if (textFreq[q]) {
-      // Term frequency weighting
-      score += 1 + Math.log(textFreq[q]);
-      // Bonus if exact phrase or term is in title/header
-      if (text.toLowerCase().includes(q)) {
-        score += 0.5;
-      }
+      matchedTokens++;
+      // Weight longer / more specific terms higher (e.g. 'christmas', '25-dec-26' > '26')
+      const tokenWeight = q.length >= 5 ? 4.0 : q.length >= 3 ? 2.5 : 1.5;
+      score += tokenWeight * (1 + Math.log(textFreq[q]));
     }
   }
+
+  // Completeness ratio: if 100% of query tokens appear in this chunk, give huge boost
+  const matchRatio = matchedTokens / queryTokens.length;
+  score += matchRatio * 15.0;
+
+  // Bonus for density: shorter chunks with high keyword matches are more targeted
+  if (score > 0 && text.length > 0) {
+    const densityBonus = (matchedTokens / Math.max(textTokens.length, 10)) * 10.0;
+    score += densityBonus;
+  }
+
   return score;
 }
 
