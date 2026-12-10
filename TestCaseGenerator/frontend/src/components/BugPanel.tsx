@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Bug, Send, Globe, CheckCircle, Loader2 } from 'lucide-react';
 import { TestCase } from '../types/testCase';
+import { apiFetch } from '../utils/apiClient';
 
 interface Props {
   failedCases: TestCase[];
@@ -10,9 +11,11 @@ interface Props {
   onProjectKeyChange: (key: string) => void;
   jiraUsername?: string;
   jiraToken?: string;
+  jiraTokenConfigured?: boolean;
   adoOrgUrl?: string;
   adoProject?: string;
   adoPat?: string;
+  adoPatConfigured?: boolean;
 }
 
 export default function BugPanel({
@@ -23,9 +26,11 @@ export default function BugPanel({
   onProjectKeyChange,
   jiraUsername = '',
   jiraToken = '',
+  jiraTokenConfigured = false,
   adoOrgUrl = '',
   adoProject = '',
-  adoPat = ''
+  adoPat = '',
+  adoPatConfigured = false
 }: Props) {
   const [targetPlatform, setTargetPlatform] = useState<'jira' | 'ado'>('jira');
   const [loading, setLoading] = useState<Record<string, boolean>>({});
@@ -38,13 +43,13 @@ export default function BugPanel({
 
     try {
       if (targetPlatform === 'ado') {
-        const res = await fetch('http://localhost:3001/api/log-ado-bug', {
+        const res = await apiFetch('/api/log-ado-bug', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             orgUrl: adoOrgUrl,
             project: adoProject,
-            pat: adoPat,
+            pat: adoPat || undefined,
             summary: `BUG: ${tc.summary}`,
             description: `Failed Test Case: ${tc.id}\nPre-conditions: ${tc.preconditions}\nSteps to Reproduce:\n${tc.testSteps}\n\nExpected Result: ${tc.expectedResult}\nActual Result: ${tc.actualResult || '(Failed in execution tool)'}`,
             priority: tc.priority === 'High' ? 'Highest' : tc.priority === 'Low' ? 'Low' : 'Medium'
@@ -61,7 +66,7 @@ export default function BugPanel({
         }
       } else {
         // Jira Bug
-        const res = await fetch('http://localhost:3001/api/log-bug', {
+        const res = await apiFetch('/api/log-bug', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -71,7 +76,7 @@ export default function BugPanel({
             priority: tc.priority === 'High' ? 'Highest' : tc.priority === 'Low' ? 'Low' : 'Medium',
             url: jiraUrl,
             username: jiraUsername,
-            token: jiraToken
+            token: jiraToken || undefined
           }),
         });
 
@@ -114,9 +119,12 @@ export default function BugPanel({
     }
   };
 
-  const isTargetConfigured = targetPlatform === 'ado' 
-    ? Boolean(adoOrgUrl && adoPat && adoProject) 
-    : Boolean(jiraUrl && projectKey && jiraUsername && jiraToken);
+  const hasAdoPat = Boolean(adoPat || adoPatConfigured);
+  const hasJiraToken = Boolean(jiraToken || jiraTokenConfigured);
+
+  const isTargetConfigured = targetPlatform === 'ado'
+    ? Boolean(adoOrgUrl && adoProject && hasAdoPat)
+    : Boolean(jiraUrl && projectKey && jiraUsername && hasJiraToken);
 
   return (
     <div className="bug-panel">
@@ -160,31 +168,41 @@ export default function BugPanel({
         </div>
 
         {targetPlatform === 'jira' ? (
-          <div style={{ display: 'flex', gap: 20 }}>
-            <div style={{ flex: 1 }}>
-              <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>Jira Instance URL</label>
-              <input 
-                type="text" 
-                placeholder="https://company.atlassian.net" 
-                value={jiraUrl}
-                onChange={(e) => handleJiraUrlUpdate(e.target.value)}
-                style={{ width: '100%' }}
-              />
+          <div>
+            <div style={{ display: 'flex', gap: 20 }}>
+              <div style={{ flex: 1 }}>
+                <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>Jira Instance URL</label>
+                <input 
+                  type="text" 
+                  placeholder="https://company.atlassian.net" 
+                  value={jiraUrl}
+                  onChange={(e) => handleJiraUrlUpdate(e.target.value)}
+                  style={{ width: '100%' }}
+                />
+              </div>
+              <div style={{ width: 220 }}>
+                <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>Project Key (Letters only)</label>
+                <input 
+                  type="text" 
+                  placeholder="e.g., MSB" 
+                  value={projectKey}
+                  onChange={(e) => handleProjectKeyUpdate(e.target.value)}
+                />
+              </div>
             </div>
-            <div style={{ width: 220 }}>
-              <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>Project Key (Letters only)</label>
-              <input 
-                type="text" 
-                placeholder="e.g., MSB" 
-                value={projectKey}
-                onChange={(e) => handleProjectKeyUpdate(e.target.value)}
-              />
-            </div>
+            {!isTargetConfigured && (
+              <small style={{ color: '#c0392b', display: 'block', marginTop: 8 }}>
+                ⚠️ Please configure your Jira URL, Project Key, Email, and API Token in <strong>Settings</strong> first.
+              </small>
+            )}
           </div>
         ) : (
           <div style={{ padding: '12px 16px', background: 'rgba(0, 120, 212, 0.05)', borderRadius: 8, border: '1px solid rgba(0, 120, 212, 0.2)' }}>
             <p style={{ fontSize: '0.9rem', color: 'var(--secondary)', margin: 0 }}>
               <strong>ADO Target:</strong> {adoOrgUrl || '(Not configured)'} / <strong>Project:</strong> {adoProject || '(Not configured)'}
+              {isTargetConfigured && (
+                <span style={{ color: '#27ae60', fontWeight: 600, marginLeft: 10 }}>• Connected</span>
+              )}
             </p>
             {!isTargetConfigured && (
               <small style={{ color: '#c0392b', display: 'block', marginTop: 4 }}>

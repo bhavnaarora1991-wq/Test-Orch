@@ -14,6 +14,7 @@ import {
   ShieldCheck
 } from 'lucide-react';
 import { TestCase } from '../types/testCase';
+import { apiFetch } from '../utils/apiClient';
 
 export interface BoardWorkItem {
   id: string;
@@ -35,6 +36,7 @@ interface ItemRunState {
 }
 
 interface Props {
+  mode?: 'cases' | 'plan';
   adoOrgUrl: string;
   adoProject: string;
   adoPat: string;
@@ -44,12 +46,15 @@ interface Props {
   provider: string;
   model: string;
   apiKey: string;
+  apiKeyConfigured?: boolean;
   endpoint?: string;
   onBatchComplete: (cases: TestCase[], combinedContext: string, batchTitle: string, isNewBatch?: boolean) => void;
+  onPlanGenerated?: (planMarkdown: string, title: string) => void;
   onStatusMessage?: (msg: { text: string; type: 'success' | 'error' | 'info' | '' }) => void;
 }
 
 export default function BoardUrlImporter({
+  mode = 'cases',
   adoOrgUrl,
   adoProject,
   adoPat,
@@ -59,8 +64,10 @@ export default function BoardUrlImporter({
   provider,
   model,
   apiKey,
+  apiKeyConfigured = false,
   endpoint,
   onBatchComplete,
+  onPlanGenerated,
   onStatusMessage
 }: Props) {
   const [boardUrl, setBoardUrl] = useState('');
@@ -85,6 +92,7 @@ export default function BoardUrlImporter({
   const [progress, setProgress] = useState<{ current: number; total: number; label: string } | null>(null);
   const [itemStates, setItemStates] = useState<Record<string, ItemRunState>>({});
   const cancelRef = useRef(false);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   const uniqueTypes = useMemo(() => {
     return Array.from(new Set(items.map(i => i.type).filter(Boolean)));
@@ -145,17 +153,17 @@ export default function BoardUrlImporter({
     setStateFilter('ALL');
 
     try {
-      const res = await fetch('http://localhost:3001/api/board-items', {
+      const res = await apiFetch('/api/board-items', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           url: resolvedUrl,
           adoOrgUrl,
           adoProject,
-          adoPat,
+          adoPat: adoPat || undefined,
           jiraUrl,
           jiraUsername,
-          jiraToken
+          jiraToken: jiraToken || undefined
         })
       });
       const data = await res.json();
@@ -203,11 +211,14 @@ export default function BoardUrlImporter({
   const handleGenerateSequential = async () => {
     const queue = selectedFilteredItems;
     if (queue.length === 0) {
-      onStatusMessage?.({ text: 'Please select at least one Story or PBI to generate test cases.', type: 'error' });
+      onStatusMessage?.({
+        text: `Please select at least one Story or PBI to generate ${mode === 'plan' ? 'a test plan' : 'test cases'}.`,
+        type: 'error'
+      });
       return;
     }
 
-    if (!apiKey) {
+    if (!apiKey && !apiKeyConfigured) {
       onStatusMessage?.({
         text: `Please configure your ${provider.toUpperCase()} API Key in Settings before generating.`,
         type: 'error'
@@ -224,6 +235,124 @@ export default function BoardUrlImporter({
       initialRunStates[item.id] = { status: 'idle' };
     }
     setItemStates(initialRunStates);
+
+    // Mode A: Test Plan — combine all selected stories/tickets with details into one unified Test Plan
+    if (mode === 'plan') {
+      const blocks: string[] = [];
+      const includedIds: string[] = [];
+      let skippedCount = 0;
+
+      for (const item of queue) {
+        if (!item.hasDetails) {
+          setItemStates(prev => ({
+            ...prev,
+            [item.id]: { status: 'skipped', error: 'No description, acceptance criteria, or comments found' }
+          }));
+          skippedCount++;
+          continue;
+        }
+        const itemLabel = item.source === 'ado' ? `ADO #${item.id}` : item.id;
+        includedIds.push(item.id);
+        setItemStates(prev => ({
+          ...prev,
+          [item.id]: { status: 'running' }
+        }));
+        blocks.push(`=== ${itemLabel}: ${item.title} ===\n${item.details}`);
+      }
+
+      if (blocks.length === 0) {
+        setGenerating(false);
+        setProgress(null);
+        onStatusMessage?.({
+          text: 'All selected items were skipped because they had no Description, Acceptance Criteria, or Comments.',
+          type: 'error'
+        });
+        return;
+      }
+
+      const combinedText = blocks.join('\n\n---\n\n');
+      const firstIncluded = queue.find(i => i.id === includedIds[0]);
+      const firstLabel = firstIncluded
+        ? `${firstIncluded.source === 'ado' ? `ADO #${firstIncluded.id}` : firstIncluded.id} — ${firstIncluded.title}`
+        : meta?.sourceDescription || boardUrl;
+      const planTitle = includedIds.length === 1
+        ? firstLabel
+        : `${meta?.sourceDescription || boardUrl} (${includedIds.length} stories)`;
+
+      setProgress({
+        current: 1,
+        total: 1,
+        label: `Generating Test Plan from ${includedIds.length} ${includedIds.length === 1 ? 'story' : 'stories'}...`
+      });
+
+      try {
+        const formData = new FormData();
+        formData.append('requirement', combinedText);
+        formData.append('model', model);
+        formData.append('provider', provider);
+        if (apiKey) formData.append('apiKey', apiKey);
+        if (endpoint) formData.append('endpoint', endpoint);
+        formData.append('type', 'plan');
+        formData.append('strictMode', 'true');
+        formData.append('useRag', includeRag ? 'true' : 'false');
+
+        const controller = new AbortController();
+        activeAbortRef.current = controller;
+        const timeoutId = setTimeout(() => controller.abort(), 90000);
+
+        const res = await apiFetch('/api/generate', {
+          method: 'POST',
+          body: formData,
+          signal: controller.signal
+        });
+        clearTimeout(timeoutId);
+        activeAbortRef.current = null;
+
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Test Plan generation failed');
+        }
+
+        onPlanGenerated?.(data.testPlan || '', planTitle);
+
+        setItemStates(prev => {
+          const next = { ...prev };
+          for (const id of includedIds) {
+            next[id] = { status: 'done', count: 1 };
+          }
+          return next;
+        });
+
+        const summaryParts = [
+          `Generated Test Plan from ${includedIds.length} ${includedIds.length === 1 ? 'story' : 'stories'}`
+        ];
+        if (skippedCount > 0) summaryParts.push(`${skippedCount} skipped (empty details)`);
+        onStatusMessage?.({
+          text: summaryParts.join(' • ') + '!',
+          type: 'success'
+        });
+      } catch (err: any) {
+        activeAbortRef.current = null;
+        const errMessage = cancelRef.current
+          ? 'Generation stopped.'
+          : err?.message || 'Test Plan generation failed';
+        setItemStates(prev => {
+          const next = { ...prev };
+          for (const id of includedIds) {
+            next[id] = { status: 'error', error: errMessage };
+          }
+          return next;
+        });
+        onStatusMessage?.({
+          text: errMessage,
+          type: cancelRef.current ? 'info' : 'error'
+        });
+      } finally {
+        setGenerating(false);
+        setProgress(null);
+      }
+      return;
+    }
 
     const allGenerated: TestCase[] = [];
     const contextParts: string[] = [];
@@ -274,7 +403,7 @@ export default function BoardUrlImporter({
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 90000);
 
-        const res = await fetch('http://localhost:3001/api/generate', {
+        const res = await apiFetch('/api/generate', {
           method: 'POST',
           body: formData,
           signal: controller.signal
@@ -388,9 +517,9 @@ export default function BoardUrlImporter({
         <div style={{
           padding: '10px 14px',
           borderRadius: 8,
-          background: '#fdecea',
-          border: '1px solid rgba(192, 57, 43, 0.25)',
-          color: '#c0392b',
+          background: 'var(--error-bg)',
+          border: '1px solid var(--error-border)',
+          color: 'var(--error-text)',
           fontSize: '0.84rem',
           display: 'flex',
           alignItems: 'center',
@@ -483,8 +612,8 @@ export default function BoardUrlImporter({
           {/* Strict Grounding Notice & Optional RAG Toggle */}
           <div style={{
             padding: '8px 16px',
-            background: '#f8fafc',
-            borderBottom: '1px solid rgba(30, 58, 95, 0.12)',
+            background: 'var(--surface-muted)',
+            borderBottom: '1px solid var(--border-subtle)',
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
@@ -492,9 +621,11 @@ export default function BoardUrlImporter({
             gap: 10,
             fontSize: '0.78rem'
           }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#1e3a5f', fontWeight: 500 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--secondary)', fontWeight: 500 }}>
               <ShieldCheck size={15} color="#27ae60" />
-              Strict Grounding Enabled — generates test cases strictly from each item&apos;s Title, Description, Acceptance Criteria &amp; Comments (no invented features).
+              {mode === 'plan'
+                ? 'Strict Grounding Enabled — generates a unified Test Plan from each selected item\u2019s Title, Description, Acceptance Criteria & Comments.'
+                : 'Strict Grounding Enabled — generates test cases strictly from each item\u2019s Title, Description, Acceptance Criteria & Comments (no invented features).'}
             </div>
             <label
               style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', color: 'var(--secondary)', fontWeight: 500 }}
@@ -577,8 +708,8 @@ export default function BoardUrlImporter({
                             borderRadius: 10,
                             fontSize: '0.73rem',
                             fontWeight: 600,
-                            background: '#eef2ff',
-                            color: '#35539d'
+                            background: 'var(--badge-soft-bg)',
+                            color: 'var(--badge-soft-text)'
                           }}>
                             {item.type}
                           </span>
@@ -637,7 +768,7 @@ export default function BoardUrlImporter({
                             </span>
                           ) : runState.status === 'done' ? (
                             <span style={{ fontSize: '0.76rem', color: '#27ae60', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                              <CheckCircle2 size={13} /> {runState.count} cases
+                              <CheckCircle2 size={13} /> {mode === 'plan' ? 'Included' : `${runState.count} cases`}
                             </span>
                           ) : runState.status === 'skipped' ? (
                             <span style={{ fontSize: '0.74rem', color: '#d35400', fontWeight: 600 }} title={runState.error}>
@@ -651,7 +782,7 @@ export default function BoardUrlImporter({
                         </td>
                       </tr>
                       {isExpanded && (
-                        <tr style={{ borderBottom: '1px solid rgba(30, 58, 95, 0.12)', background: '#f8fafc' }}>
+                        <tr style={{ borderBottom: '1px solid var(--border-subtle)', background: 'var(--surface-muted)' }}>
                           <td colSpan={6} style={{ padding: '10px 16px' }}>
                             <pre style={{
                               margin: 0,
@@ -680,7 +811,7 @@ export default function BoardUrlImporter({
           <div style={{
             padding: '12px 16px',
             borderTop: '1px solid var(--border)',
-            background: '#fafbfc',
+            background: 'var(--surface-subtle)',
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
@@ -706,7 +837,9 @@ export default function BoardUrlImporter({
                 </div>
               ) : (
                 <span style={{ fontSize: '0.8rem', color: 'var(--muted)' }}>
-                  Items are processed sequentially one by one and grouped by Story/PBI ID in the Generated Test Cases table below.
+                  {mode === 'plan'
+                    ? 'All selected stories/tickets will be combined to generate a unified Test Plan below.'
+                    : 'Items are processed sequentially one by one and grouped by Story/PBI ID in the Generated Test Cases table below.'}
                 </span>
               )}
             </div>
@@ -716,10 +849,13 @@ export default function BoardUrlImporter({
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  onClick={() => { cancelRef.current = true; }}
+                  onClick={() => {
+                    cancelRef.current = true;
+                    activeAbortRef.current?.abort();
+                  }}
                   style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#c0392b', borderColor: '#c0392b' }}
                 >
-                  <Square size={14} /> Stop Batch
+                  <Square size={14} /> {mode === 'plan' ? 'Cancel' : 'Stop Batch'}
                 </button>
               )}
               <button
@@ -747,7 +883,11 @@ export default function BoardUrlImporter({
             type="button"
             className="btn btn-primary"
             disabled
-            title="Fetch and select stories above to generate test cases"
+            title={
+              mode === 'plan'
+                ? 'Fetch and select stories above to generate a test plan'
+                : 'Fetch and select stories above to generate test cases'
+            }
           >
             <Play size={18} /> Generate
           </button>

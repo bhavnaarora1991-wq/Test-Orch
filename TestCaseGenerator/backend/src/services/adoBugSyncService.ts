@@ -1,14 +1,16 @@
-import { cleanOrgUrl, getAuthHeaders, AdoConfig } from './adoService';
+import { cleanOrgUrl, getAuthHeaders, resolveAdoConfig, AdoConfig } from './adoService';
 import { addHistoricalBugs, HistoricalBug } from './ragService';
+import { sanitizeUrlForLog } from './securityConfig';
 
 /**
  * Fetch recently closed or active Bugs from Azure DevOps using WIQL (Work Item Query Language)
  */
-export async function syncAdoBugsToRag(config: AdoConfig, maxCount = 50): Promise<{ count: number; bugs: HistoricalBug[] }> {
-  const org = cleanOrgUrl(config.orgUrl);
-  if (!org || !config.pat || !config.project) {
+export async function syncAdoBugsToRag(inputConfig: Partial<AdoConfig>, maxCount = 50): Promise<{ count: number; bugs: HistoricalBug[] }> {
+  const config = resolveAdoConfig(inputConfig);
+  if (!config.orgUrl || !config.pat || !config.project) {
     throw new Error('ADO Organization URL, Project, and PAT are required.');
   }
+  const org = cleanOrgUrl(config.orgUrl);
 
   // 1. Execute WIQL query to find Bug IDs in the project
   const wiqlUrl = `${org}/${encodeURIComponent(config.project)}/_apis/wit/wiql?api-version=7.1`;
@@ -16,7 +18,7 @@ export async function syncAdoBugsToRag(config: AdoConfig, maxCount = 50): Promis
     query: `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.WorkItemType] = 'Bug' ORDER BY [System.ChangedDate] DESC`
   };
 
-  console.log(`[RAG-ADO] Executing WIQL query: ${wiqlUrl}`);
+  console.log(`[RAG-ADO] Executing WIQL query: ${sanitizeUrlForLog(wiqlUrl)}`);
   const res = await fetch(wiqlUrl, {
     method: 'POST',
     headers: getAuthHeaders(config.pat),

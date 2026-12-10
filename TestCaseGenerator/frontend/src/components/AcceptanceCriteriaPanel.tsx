@@ -46,6 +46,12 @@ export default function AcceptanceCriteriaPanel({ provider, model, apiKey }: Pro
   const [loading, setLoading] = useState(false);
   const [criteria, setCriteria] = useState<AcceptanceCriterion[]>([]);
   const [message, setMessage] = useState<{ text: string; type: 'success' | 'error' | '' }>({ text: '', type: '' });
+
+  React.useEffect(() => {
+    if (!message.text || message.type === 'error') return;
+    const timer = setTimeout(() => setMessage({ text: '', type: '' }), 4000);
+    return () => clearTimeout(timer);
+  }, [message]);
   const [filterCat, setFilterCat] = useState('All');
   const [filterPri, setFilterPri] = useState('All');
   const fileInputRef = useRef<HTMLInputElement>(null);

@@ -1,9 +1,9 @@
 import path from 'path';
 import * as mammoth from 'mammoth';
-import * as XLSX from 'xlsx';
+import readXlsxFile from 'read-excel-file/node';
 import { extractPdfText } from '../utils/pdfExtractor';
 
-export const SUPPORTED_EXTENSIONS = ['.pdf', '.docx', '.txt', '.md', '.csv', '.xlsx', '.xls'];
+export const SUPPORTED_EXTENSIONS = ['.pdf', '.docx', '.txt', '.md', '.csv', '.xlsx'];
 export const MAX_FILE_CHARS = 12000;
 
 export interface ExtractedFileContent {
@@ -15,9 +15,17 @@ export interface ExtractedFileContent {
   truncated: boolean;
 }
 
+/** Format a cell value safely into plain text */
+function cellToString(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  if (val instanceof Date) return val.toISOString().split('T')[0];
+  return String(val).replace(/\r?\n/g, ' ').trim();
+}
+
 /** Extract clean text from an uploaded file buffer for any supported extension */
 export async function extractTextFromBuffer(buffer: Buffer, fileName: string): Promise<ExtractedFileContent> {
-  const ext = path.extname(fileName).toLowerCase();
+  const safeName = path.basename(fileName || 'file');
+  const ext = path.extname(safeName).toLowerCase();
   let rawText = '';
 
   if (ext === '.pdf') {
@@ -27,18 +35,21 @@ export async function extractTextFromBuffer(buffer: Buffer, fileName: string): P
     rawText = result.value || '';
   } else if (ext === '.txt' || ext === '.md' || ext === '.csv') {
     rawText = buffer.toString('utf-8');
-  } else if (ext === '.xlsx' || ext === '.xls') {
-    const workbook = XLSX.read(buffer, { type: 'buffer' });
+  } else if (ext === '.xlsx') {
+    const sheets = await readXlsxFile(buffer);
     const sheetsText: string[] = [];
-    for (const sheetName of workbook.SheetNames) {
-      const sheet = workbook.Sheets[sheetName];
-      if (!sheet) continue;
-      const csv = XLSX.utils.sheet_to_csv(sheet, { blankrows: false }).trim();
-      if (csv) {
-        sheetsText.push(`=== Sheet: ${sheetName} ===\n${csv}`);
+    for (const { sheet: sheetName, data: rows } of sheets) {
+      const lines = rows
+        .map(row => row.map(cellToString).join(', '))
+        .map(line => line.trim())
+        .filter(line => line.replace(/,/g, '').trim().length > 0);
+      if (lines.length > 0) {
+        sheetsText.push(`=== Sheet: ${sheetName} ===\n${lines.join('\n')}`);
       }
     }
     rawText = sheetsText.join('\n\n');
+  } else if (ext === '.xls') {
+    throw new Error('Legacy binary .xls files are blocked for security. Please save the workbook as .xlsx or .csv and upload again.');
   } else {
     throw new Error(`Unsupported file type "${ext}". Supported formats: ${SUPPORTED_EXTENSIONS.join(', ')}`);
   }
@@ -51,7 +62,7 @@ export async function extractTextFromBuffer(buffer: Buffer, fileName: string): P
     : cleaned;
 
   return {
-    name: path.basename(fileName),
+    name: safeName,
     ext,
     sizeBytes: buffer.length,
     text,

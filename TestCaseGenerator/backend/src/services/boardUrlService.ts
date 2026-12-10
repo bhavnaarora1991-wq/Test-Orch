@@ -4,8 +4,9 @@
  * Title + Description + Acceptance Criteria + Comments.
  */
 
-import { AdoConfig, cleanOrgUrl, getAuthHeaders } from './adoService';
+import { AdoConfig, cleanOrgUrl, getAuthHeaders, resolveAdoConfig } from './adoService';
 import { JiraConfig, getJiraConfig, sanitizeJiraUrl } from './mcpClient';
+import { getStoredSecrets, validateAdoUrl, validateJiraUrl } from './securityConfig';
 
 export interface WorkItemSummary {
   id: string;
@@ -68,29 +69,34 @@ function extractAdfText(node: any): string {
   return text;
 }
 
-/** Detect whether a pasted URL belongs to Azure DevOps or Jira */
-export function detectUrlPlatform(rawUrl: string): 'ado' | 'jira' | null {
-  const lower = (rawUrl || '').trim().toLowerCase();
-  if (
-    lower.includes('dev.azure.com') ||
-    lower.includes('.visualstudio.com') ||
-    lower.includes('/_sprints/') ||
-    lower.includes('/_boards/') ||
-    lower.includes('/_backlogs/') ||
-    lower.includes('/_queries/') ||
-    lower.includes('/_workitems/')
-  ) {
+/** Strictly detect whether a pasted HTTPS URL belongs to a trusted Azure DevOps or Jira host */
+export function detectUrlPlatform(rawUrl: string, configuredJiraUrl?: string): 'ado' | 'jira' | null {
+  let parsed: URL;
+  try {
+    parsed = new URL((rawUrl || '').trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === 'dev.azure.com' || host.endsWith('.visualstudio.com')) {
     return 'ado';
   }
-  if (
-    lower.includes('.atlassian.net') ||
-    lower.includes('/jira/') ||
-    lower.includes('/browse/') ||
-    lower.includes('?jql=') ||
-    lower.includes('&jql=') ||
-    lower.includes('/boards/')
-  ) {
+  if (host.endsWith('.atlassian.net')) {
     return 'jira';
+  }
+  const storedJira = configuredJiraUrl || getStoredSecrets().jiraUrl || '';
+  if (storedJira) {
+    try {
+      const cfgHost = new URL(storedJira.startsWith('http') ? storedJira : `https://${storedJira}`).hostname.toLowerCase();
+      if (cfgHost && host === cfgHost) {
+        return 'jira';
+      }
+    } catch {
+      // ignore invalid stored config
+    }
   }
   return null;
 }
@@ -110,10 +116,27 @@ async function fetchAdoJson(url: string, pat: string, init?: RequestInit): Promi
   if (!res.ok || !contentType.includes('json')) {
     if (text.includes('<!DOCTYPE') || text.includes('<html') || res.status === 203) {
       throw new Error(
-        `Azure DevOps authentication failed (${res.status}). Please verify your ADO PAT in Settings has 'Work Items: Read' access.`
+        `Azure DevOps authentication failed (${res.status}). Please verify your ADO PAT in Settings is valid, not expired, and has 'Work Items: Read' access.`
       );
     }
-    throw new Error(`ADO API error (${res.status}): ${text.slice(0, 200)}`);
+    let parsedMessage = '';
+    try {
+      const errJson = JSON.parse(text);
+      parsedMessage = errJson?.message || errJson?.value?.Message || '';
+    } catch {
+      // not JSON
+    }
+    if (res.status === 401) {
+      throw new Error(
+        `Azure DevOps authentication failed (401 Unauthorized)${parsedMessage ? `: ${parsedMessage}` : '.'} Your ADO PAT in Settings may be expired, revoked, scoped to a different organization, or missing 'Work Items: Read' permission. Please update your PAT and click 'Test & Save' in Settings.`
+      );
+    }
+    if (res.status === 403) {
+      throw new Error(
+        `Azure DevOps permission denied (403 Forbidden)${parsedMessage ? `: ${parsedMessage}` : '.'} Ensure your PAT has 'Work Items: Read' access to this project/query.`
+      );
+    }
+    throw new Error(`ADO API error (${res.status}): ${parsedMessage || text.slice(0, 200)}`);
   }
   return JSON.parse(text);
 }
@@ -222,25 +245,21 @@ async function hydrateAdoWorkItems(
   return results;
 }
 
-export async function fetchAdoItemsFromUrl(rawUrl: string, config: AdoConfig): Promise<UrlFetchResult> {
-  const cleanUrl = rawUrl.trim();
-  const org = cleanOrgUrl(cleanUrl.includes('dev.azure.com') || cleanUrl.includes('visualstudio.com') ? cleanUrl : config.orgUrl);
-  const pat = (config.pat || '').trim();
+export async function fetchAdoItemsFromUrl(rawUrl: string, inputConfig: Partial<AdoConfig>): Promise<UrlFetchResult> {
+  const cleanUrl = validateAdoUrl(rawUrl);
+  const resolved = resolveAdoConfig(inputConfig);
+  const org = cleanOrgUrl(cleanUrl);
+  const pat = resolved.pat;
 
   if (!org || !pat) {
     throw new Error('Azure DevOps Organization URL and Personal Access Token (PAT) must be configured in Settings.');
   }
 
-  let parsed: URL;
-  try {
-    parsed = new URL(cleanUrl);
-  } catch {
-    throw new Error('Invalid Azure DevOps URL format.');
-  }
+  const parsed = new URL(cleanUrl);
 
   // Extract project name from URL path
   const segments = parsed.pathname.split('/').filter(Boolean).map(s => decodeURIComponent(s));
-  let project = config.project || '';
+  let project = resolved.project || '';
   if (parsed.hostname.toLowerCase() === 'dev.azure.com' && segments.length >= 2 && !segments[1].startsWith('_')) {
     project = segments[1];
   } else if (parsed.hostname.toLowerCase().includes('.visualstudio.com') && segments.length >= 1 && !segments[0].startsWith('_')) {
@@ -527,9 +546,10 @@ export async function fetchJiraItemsFromUrl(
   overrideConfig?: Partial<JiraConfig>
 ): Promise<UrlFetchResult> {
   const cleanUrl = rawUrl.trim();
-  const baseFromUrl = sanitizeJiraUrl(cleanUrl);
+  const configuredJiraUrl = overrideConfig?.url || getStoredSecrets().jiraUrl;
+  const baseFromUrl = validateJiraUrl(cleanUrl, configuredJiraUrl);
   const jira = getJiraConfig({
-    url: baseFromUrl || overrideConfig?.url,
+    url: baseFromUrl,
     username: overrideConfig?.username,
     token: overrideConfig?.token
   });
@@ -538,7 +558,7 @@ export async function fetchJiraItemsFromUrl(
     throw new Error('Jira credentials not configured. Please enter your Jira Email and API Token in Settings.');
   }
 
-  const baseUrl = baseFromUrl || jira.url;
+  const baseUrl = sanitizeJiraUrl(baseFromUrl, configuredJiraUrl);
   const authHeader = Buffer.from(`${jira.username}:${jira.token}`).toString('base64');
 
   let parsed: URL;

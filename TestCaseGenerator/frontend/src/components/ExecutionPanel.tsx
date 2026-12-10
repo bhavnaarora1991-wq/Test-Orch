@@ -25,12 +25,14 @@ import {
   Pencil
 } from 'lucide-react';
 import { TestCase } from '../types/testCase';
+import { apiFetch, ensureSessionToken, getAuthorizedAssetUrl } from '../utils/apiClient';
 import { extractTestDataFields, TestDataField } from '../utils/testDataExtractor';
 
 export type ExecutionStatus = 'Not Started' | 'In Progress' | 'Pass' | 'Fail' | 'Blocked' | 'Not Applicable';
 
 export interface TestExecutionDetail {
   status: 'Pass' | 'Fail';
+  displayStatus?: ExecutionStatus;
   durationFormatted: string;
   logs: string[];
   screenshotUrl?: string;
@@ -43,6 +45,9 @@ export interface TestExecutionDetail {
 interface Props {
   testCases: TestCase[];
   results: Record<string, ExecutionStatus>;
+  executionDetails?: Record<string, TestExecutionDetail>;
+  onSaveExecutionDetail?: (tcId: string, detail: TestExecutionDetail) => void;
+  onClearExecutionDetails?: () => void;
   onStatusChange: (id: string, status: ExecutionStatus) => void;
   onUpdateTestCase?: (tcId: string, updates: Partial<TestCase>) => void;
   onResetAll?: () => void;
@@ -61,6 +66,9 @@ interface Props {
 export default function ExecutionPanel({
   testCases,
   results,
+  executionDetails: externalExecutionDetails,
+  onSaveExecutionDetail,
+  onClearExecutionDetails,
   onStatusChange,
   onUpdateTestCase,
   onResetAll,
@@ -85,14 +93,38 @@ export default function ExecutionPanel({
   // Show/hide password toggle inside edit/prompt modal
   const [visiblePasswords, setVisiblePasswords] = useState<Record<string, boolean>>({});
 
-  // Stored execution details (logs, duration, screenshot, script, error)
-  const [executionDetails, setExecutionDetails] = useState<Record<string, TestExecutionDetail>>(() => {
+  // Stored execution details (lifted to App.tsx when provided so switching tabs during Run All never drops reports)
+  const [localExecutionDetails, setLocalExecutionDetails] = useState<Record<string, TestExecutionDetail>>(() => {
     try {
       return JSON.parse(localStorage.getItem('playwright_execution_details') || '{}');
     } catch {
       return {};
     }
   });
+  const executionDetails = externalExecutionDetails ?? localExecutionDetails;
+
+  const saveDetail = (tcId: string, detail: TestExecutionDetail) => {
+    if (onSaveExecutionDetail) {
+      onSaveExecutionDetail(tcId, detail);
+    } else {
+      setLocalExecutionDetails(prev => {
+        const next = { ...prev, [tcId]: detail };
+        try {
+          localStorage.setItem('playwright_execution_details', JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+    }
+  };
+
+  const clearDetails = () => {
+    if (onClearExecutionDetails) {
+      onClearExecutionDetails();
+    } else {
+      setLocalExecutionDetails({});
+      localStorage.removeItem('playwright_execution_details');
+    }
+  };
 
   // Modal states
   const [activeScriptModal, setActiveScriptModal] = useState<{ id: string; script: string; summary: string } | null>(null);
@@ -112,6 +144,12 @@ export default function ExecutionPanel({
     placeAbove: boolean;
   } | null>(null);
   const [copied, setCopied] = useState(false);
+  const [, setTokenTick] = useState(0);
+
+  // Ensure session token is ready so screenshot <img> URLs always carry the live token
+  useEffect(() => {
+    ensureSessionToken().then(() => setTokenTick(t => t + 1)).catch(() => {});
+  }, []);
 
   // Pre-compute extracted test data fields for every test case
   const fieldsByTestId = useMemo(() => {
@@ -122,12 +160,13 @@ export default function ExecutionPanel({
     return map;
   }, [testCases]);
 
-  // Persist execution details
+  // Sync fallback local state only when not controlled by App.tsx
   useEffect(() => {
+    if (externalExecutionDetails !== undefined) return;
     try {
-      localStorage.setItem('playwright_execution_details', JSON.stringify(executionDetails));
+      localStorage.setItem('playwright_execution_details', JSON.stringify(localExecutionDetails));
     } catch {}
-  }, [executionDetails]);
+  }, [localExecutionDetails, externalExecutionDetails]);
 
   const getMissingRequiredFields = (tcId: string): TestDataField[] => {
     const fields = fieldsByTestId[tcId] || [];
@@ -168,7 +207,7 @@ export default function ExecutionPanel({
     const activeData = testDataMap[tc.id] ?? {};
 
     try {
-      const res = await fetch('http://localhost:3001/api/automation/run', {
+      const res = await apiFetch('/api/automation/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -199,19 +238,17 @@ export default function ExecutionPanel({
           }
         }
 
-        setExecutionDetails(prev => ({
-          ...prev,
-          [tc.id]: {
-            status: data.status,
-            durationFormatted: data.durationFormatted || '0.00s',
-            logs: data.logs || [],
-            screenshotUrl: data.screenshotUrl ? `http://localhost:3001${data.screenshotUrl}` : undefined,
-            error: data.error,
-            script: data.script,
-            targetUrl: data.targetUrl || targetUrl,
-            missingFields: data.missingFields
-          }
-        }));
+        saveDetail(tc.id, {
+          status: data.status === 'Pass' ? 'Pass' : 'Fail',
+          displayStatus: statusResult,
+          durationFormatted: data.durationFormatted || '0.00s',
+          logs: data.logs || [],
+          screenshotUrl: data.screenshotUrl || undefined,
+          error: data.error,
+          script: data.script,
+          targetUrl: data.targetUrl || targetUrl,
+          missingFields: data.missingFields
+        });
 
         return data.status === 'Pass';
       } else {
@@ -219,30 +256,26 @@ export default function ExecutionPanel({
         if (onUpdateTestCase) {
           onUpdateTestCase(tc.id, { actualResult: data.error || 'Failed to execute test' });
         }
-        setExecutionDetails(prev => ({
-          ...prev,
-          [tc.id]: {
-            status: 'Fail',
-            durationFormatted: '0.00s',
-            logs: [`Execution failed to start: ${data.error || 'Server error'}`],
-            error: data.error || 'Failed to execute test',
-            targetUrl
-          }
-        }));
+        saveDetail(tc.id, {
+          status: 'Fail',
+          displayStatus: 'Fail',
+          durationFormatted: '0.00s',
+          logs: [`Execution failed to start: ${data.error || 'Server error'}`],
+          error: data.error || 'Failed to execute test',
+          targetUrl
+        });
         return false;
       }
     } catch (err: any) {
       onStatusChange(tc.id, 'Fail');
-      setExecutionDetails(prev => ({
-        ...prev,
-        [tc.id]: {
-          status: 'Fail',
-          durationFormatted: '0.00s',
-          logs: [`Network error communicating with backend: ${err?.message}`],
-          error: err?.message || 'Network error',
-          targetUrl
-        }
-      }));
+      saveDetail(tc.id, {
+        status: 'Fail',
+        displayStatus: 'Fail',
+        durationFormatted: '0.00s',
+        logs: [`Network error communicating with backend: ${err?.message}`],
+        error: err?.message || 'Network error',
+        targetUrl
+      });
       return false;
     } finally {
       setExecutingId(null);
@@ -282,12 +315,12 @@ export default function ExecutionPanel({
   /** Open Playwright script modal */
   const handleViewScript = async (tc: TestCase) => {
     try {
-      const res = await fetch('http://localhost:3001/api/automation/generate-script', {
+      const res = await apiFetch('/api/automation/generate-script', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           testCase: tc,
-          targetUrl: targetUrl || 'https://www.google.com',
+          targetUrl: targetUrl || '',
           testData: testDataMap[tc.id] || {}
         })
       });
@@ -477,9 +510,8 @@ export default function ExecutionPanel({
                 } else {
                   testCases.forEach(tc => onStatusChange(tc.id, 'Not Started'));
                 }
-                setExecutionDetails({});
-                localStorage.removeItem('playwright_execution_details');
-                fetch('http://localhost:3001/api/automation/clear-session', { method: 'POST' }).catch(() => {});
+                clearDetails();
+                apiFetch('/api/automation/clear-session', { method: 'POST' }).catch(() => {});
               }}
               style={{ fontSize: '0.85rem', padding: '8px 14px', display: 'flex', alignItems: 'center', gap: 6 }}
               title="Reset all test case statuses to Not Started"
@@ -646,7 +678,27 @@ export default function ExecutionPanel({
             <tbody>
               {testCases.map((tc) => {
                 const currentStatus = results[tc.id] || 'Not Started';
-                const detail = executionDetails[tc.id];
+                const storedDetail = executionDetails[tc.id];
+                const hasExecuted =
+                  Boolean(storedDetail) ||
+                  (currentStatus !== 'Not Started' && currentStatus !== 'In Progress') ||
+                  Boolean(tc.actualResult && tc.actualResult.trim());
+                const detail: TestExecutionDetail | undefined = storedDetail
+                  ? storedDetail
+                  : hasExecuted
+                  ? {
+                      status: currentStatus === 'Pass' ? 'Pass' : 'Fail',
+                      displayStatus: currentStatus,
+                      durationFormatted: '—',
+                      logs: [
+                        `Status: ${currentStatus}`,
+                        ...(tc.expectedResult ? [`Expected Result: ${tc.expectedResult}`] : []),
+                        ...(tc.actualResult ? [`Actual Result: ${tc.actualResult}`] : [])
+                      ],
+                      error: currentStatus === 'Fail' ? tc.actualResult || 'Execution failed' : undefined,
+                      targetUrl: targetUrl || undefined
+                    }
+                  : undefined;
                 const isRunningThis = executingId === tc.id;
                 const fields = fieldsByTestId[tc.id] || [];
                 const tcData = testDataMap[tc.id] || {};
@@ -674,8 +726,8 @@ export default function ExecutionPanel({
                         marginBottom: 6,
                         padding: '6px 10px',
                         borderRadius: 6,
-                        background: '#f8fafc',
-                        border: '1px solid rgba(30, 58, 95, 0.14)',
+                        background: 'var(--surface-muted)',
+                        border: '1px solid var(--border-subtle)',
                         fontSize: '0.8rem',
                         lineHeight: 1.4,
                         overflowWrap: 'anywhere',
@@ -690,16 +742,16 @@ export default function ExecutionPanel({
                         padding: '6px 10px',
                         borderRadius: 6,
                         background: currentStatus === 'Pass'
-                          ? 'rgba(39, 174, 96, 0.06)'
+                          ? 'rgba(39, 174, 96, 0.08)'
                           : currentStatus === 'Fail'
-                          ? 'rgba(192, 57, 43, 0.06)'
-                          : '#f8fafc',
+                          ? 'rgba(192, 57, 43, 0.08)'
+                          : 'var(--surface-muted)',
                         border: `1px solid ${
                           currentStatus === 'Pass'
                             ? 'rgba(39, 174, 96, 0.25)'
                             : currentStatus === 'Fail'
                             ? 'rgba(192, 57, 43, 0.25)'
-                            : 'rgba(30, 58, 95, 0.14)'
+                            : 'var(--border-subtle)'
                         }`,
                         fontSize: '0.8rem',
                         lineHeight: 1.4,
@@ -776,7 +828,7 @@ export default function ExecutionPanel({
                           display: 'inline-block',
                           fontSize: '0.74rem',
                           color: 'var(--muted)',
-                          background: '#f1f5f9',
+                          background: 'var(--chip-bg)',
                           padding: '4px 10px',
                           borderRadius: 12,
                           fontStyle: 'italic'
@@ -871,7 +923,7 @@ export default function ExecutionPanel({
                           )}
                         </div>
 
-                        {mode === 'automation' && detail?.durationFormatted && currentStatus !== 'In Progress' && currentStatus !== 'Not Started' && (
+                        {mode === 'automation' && detail?.durationFormatted && detail.durationFormatted !== '—' && currentStatus !== 'In Progress' && currentStatus !== 'Not Started' && (
                           <span style={{ fontSize: '0.74rem', color: 'var(--muted)', marginLeft: 24 }}>
                             ⏱ {detail.durationFormatted}
                           </span>
@@ -978,7 +1030,7 @@ export default function ExecutionPanel({
             maxHeight: '260px',
             overflowY: 'auto',
             padding: '12px 14px',
-            background: '#ffffff',
+            background: 'var(--surface)',
             color: 'var(--text)',
             border: '1.5px solid var(--border)',
             borderRadius: 10,
@@ -1396,25 +1448,31 @@ export default function ExecutionPanel({
             </div>
 
             <div style={{ padding: 20, overflowY: 'auto', flex: 1, display: 'flex', flexDirection: 'column', gap: 16 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap', padding: '12px 16px', background: activeReportModal.detail.status === 'Pass' ? 'rgba(39, 174, 96, 0.08)' : 'rgba(192, 57, 43, 0.08)', borderRadius: 8 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  {getStatusIcon(activeReportModal.detail.status)}
-                  <strong style={{ color: activeReportModal.detail.status === 'Pass' ? '#27ae60' : '#c0392b' }}>
-                    Result: {activeReportModal.detail.status.toUpperCase()}
-                  </strong>
-                </div>
-                <span style={{ fontSize: '0.85rem', color: 'var(--muted)' }}>
-                  Duration: {activeReportModal.detail.durationFormatted}
-                </span>
-                {activeReportModal.detail.targetUrl && (
-                  <span style={{ fontSize: '0.85rem', color: 'var(--muted)' }}>
-                    Target: {activeReportModal.detail.targetUrl}
-                  </span>
-                )}
-              </div>
+              {(() => {
+                const reportStatus = activeReportModal.detail.displayStatus || activeReportModal.detail.status;
+                const isPass = reportStatus === 'Pass';
+                return (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap', padding: '12px 16px', background: isPass ? 'rgba(39, 174, 96, 0.08)' : 'rgba(192, 57, 43, 0.08)', borderRadius: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      {getStatusIcon(reportStatus)}
+                      <strong style={{ color: isPass ? '#27ae60' : '#c0392b' }}>
+                        Result: {reportStatus.toUpperCase()}
+                      </strong>
+                    </div>
+                    <span style={{ fontSize: '0.85rem', color: 'var(--muted)' }}>
+                      Duration: {activeReportModal.detail.durationFormatted || '—'}
+                    </span>
+                    {activeReportModal.detail.targetUrl && (
+                      <span style={{ fontSize: '0.85rem', color: 'var(--muted)' }}>
+                        Target: {activeReportModal.detail.targetUrl}
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
 
               {activeReportModal.detail.error && (
-                <div style={{ padding: 12, borderRadius: 8, background: '#fdecea', border: '1px solid rgba(192, 57, 43, 0.2)', color: '#c0392b', fontSize: '0.85rem' }}>
+                <div style={{ padding: 12, borderRadius: 8, background: 'var(--error-bg)', border: '1px solid var(--error-border)', color: 'var(--error-text)', fontSize: '0.85rem' }}>
                   <strong>Failure Reason:</strong>
                   <div style={{ marginTop: 4, fontFamily: 'monospace', whiteSpace: 'pre-wrap' }}>{activeReportModal.detail.error}</div>
                 </div>
@@ -1427,7 +1485,7 @@ export default function ExecutionPanel({
                   </h4>
                   <div style={{ borderRadius: 8, overflow: 'hidden', border: '1px solid var(--border)', background: '#000', maxHeight: 350, textAlign: 'center' }}>
                     <img
-                      src={activeReportModal.detail.screenshotUrl}
+                      src={getAuthorizedAssetUrl(activeReportModal.detail.screenshotUrl)}
                       alt="Execution Screenshot"
                       style={{ maxWidth: '100%', maxHeight: 350, objectFit: 'contain' }}
                     />

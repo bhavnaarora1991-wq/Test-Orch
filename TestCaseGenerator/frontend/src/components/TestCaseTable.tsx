@@ -202,7 +202,7 @@ export default function TestCaseTable({
                           display: 'inline-block',
                           fontSize: '0.74rem',
                           color: 'var(--muted)',
-                          background: '#f1f5f9',
+                          background: 'var(--chip-bg)',
                           padding: '4px 10px',
                           borderRadius: 12,
                           fontStyle: 'italic'

@@ -1,26 +1,42 @@
-import * as XLSX from 'xlsx';
+import writeXlsxFile from 'write-excel-file/browser';
 import { TestCase } from '../types/testCase';
+import { sanitizeSpreadsheetCell } from '../utils/apiClient';
 
 interface Props {
   testCases: TestCase[];
 }
 
-function toRows(testCases: TestCase[]) {
-  return testCases.map((tc) => ({
-    'Test Case ID': tc.id,
-    Summary: tc.summary,
-    Preconditions: tc.preconditions,
-    'Test Steps': tc.testSteps,
-    'Expected Result': tc.expectedResult,
-    'Test Type': tc.testType,
-    Priority: tc.priority,
-    Category: tc.category,
-  }));
+const HEADERS = [
+  'Test Case ID',
+  'Summary',
+  'Preconditions',
+  'Test Steps',
+  'Expected Result',
+  'Test Type',
+  'Priority',
+  'Category'
+];
+
+function toSafeMatrix(testCases: TestCase[]): string[][] {
+  return testCases.map((tc) => [
+    sanitizeSpreadsheetCell(tc.id),
+    sanitizeSpreadsheetCell(tc.summary),
+    sanitizeSpreadsheetCell(tc.preconditions),
+    sanitizeSpreadsheetCell(tc.testSteps),
+    sanitizeSpreadsheetCell(tc.expectedResult),
+    sanitizeSpreadsheetCell(tc.testType),
+    sanitizeSpreadsheetCell(tc.priority),
+    sanitizeSpreadsheetCell(tc.category)
+  ]);
+}
+
+function escapeCsvField(val: string): string {
+  return `"${val.replace(/"/g, '""')}"`;
 }
 
 function downloadCSV(testCases: TestCase[]) {
-  const ws = XLSX.utils.json_to_sheet(toRows(testCases));
-  const csv = XLSX.utils.sheet_to_csv(ws);
+  const rows = [HEADERS, ...toSafeMatrix(testCases)];
+  const csv = rows.map(row => row.map(escapeCsvField).join(',')).join('\n');
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -30,16 +46,16 @@ function downloadCSV(testCases: TestCase[]) {
   URL.revokeObjectURL(url);
 }
 
-function downloadXLSX(testCases: TestCase[]) {
-  const ws = XLSX.utils.json_to_sheet(toRows(testCases));
-  // Auto-width columns
-  const cols = Object.keys(toRows(testCases)[0]).map((k) => ({
-    wch: Math.max(k.length, 20),
-  }));
-  ws['!cols'] = cols;
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Test Cases');
-  XLSX.writeFile(wb, `test_cases_${Date.now()}.xlsx`);
+async function downloadXLSX(testCases: TestCase[]) {
+  const headerRow = HEADERS.map((h) => ({ type: String, value: h, fontWeight: 'bold' as const }));
+  const dataRows = toSafeMatrix(testCases).map((row) =>
+    row.map((cell) => ({ type: String, value: cell }))
+  );
+  const columns = HEADERS.map((h) => ({ width: Math.max(h.length + 4, 22) }));
+  await writeXlsxFile([headerRow, ...dataRows], {
+    columns,
+    sheet: 'Test Cases'
+  }).toFile(`test_cases_${Date.now()}.xlsx`);
 }
 
 export default function ExportBar({ testCases }: Props) {

@@ -115,10 +115,13 @@ router.post('/', upload.array('wireframes', 10), async (req: Request, res: Respo
 
       const geminiModel = model || 'gemini-1.5-flash';
       const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${apiKey}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey
+          },
           body: JSON.stringify({ contents: [{ parts }] })
         }
       );
@@ -171,8 +174,6 @@ router.post('/', upload.array('wireframes', 10), async (req: Request, res: Respo
       const textPrompt = buildACPrompt(description.trim(), 0);
 
       if (provider === 'groq' && apiKey) {
-        rawContent = await generateWithGroq(textPrompt, model, apiKey, 'cases') as unknown as string;
-        // generateWithGroq returns parsed test cases for 'cases' type — re-call with raw approach
         const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
           headers: {

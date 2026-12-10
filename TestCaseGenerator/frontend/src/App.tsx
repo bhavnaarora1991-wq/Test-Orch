@@ -24,19 +24,28 @@ import {
   Eye,
   EyeOff,
   ArrowRight,
-  Link2
+  Link2,
+  Sun,
+  Moon,
+  X,
+  Activity,
+  AlertCircle,
+  MinusCircle
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { TestCase } from './types/testCase';
 import TestCaseTable from './components/TestCaseTable';
-import ExecutionPanel from './components/ExecutionPanel';
+import ExecutionPanel, { TestExecutionDetail } from './components/ExecutionPanel';
 import BugPanel from './components/BugPanel';
 import KnowledgeBasePanel from './components/KnowledgeBasePanel';
 import BoardUrlImporter from './components/BoardUrlImporter';
 import MultiFileImporter from './components/MultiFileImporter';
+import UploadToTrackerModal from './components/UploadToTrackerModal';
+import ActivityLogsPanel, { ActivityLogItem } from './components/ActivityLogsPanel';
 import {
   extractTestDataFields
 } from './utils/testDataExtractor';
+import { apiFetch, sanitizeSpreadsheetCell } from './utils/apiClient';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 /** Extract a Jira issue key from either a plain ID or a full Atlassian URL */
@@ -100,7 +109,7 @@ Every test case must explicitly reference the acceptance criterion it is derived
 Check if each test case is strictly derived from the acceptance criteria.
 Flag any that introduce new functionality.`;
 
-type ActiveMenu = 'dashboard' | 'plan' | 'cases' | 'execute' | 'bugs' | 'knowledge' | 'settings';
+type ActiveMenu = 'dashboard' | 'plan' | 'cases' | 'execute' | 'bugs' | 'knowledge' | 'activity' | 'settings';
 type ActivePanel = 'file' | 'board' | 'instructions' | null;
 
 const GROQ_MODELS = [
@@ -143,7 +152,7 @@ const GEMINI_MODELS = [
 export default function App() {
   const [activeMenu, setActiveMenu] = useState<ActiveMenu>(() => {
     const saved = localStorage.getItem('activeMenu') as ActiveMenu;
-    if (saved && ['dashboard', 'plan', 'cases', 'execute', 'bugs', 'knowledge', 'settings'].includes(saved)) {
+    if (saved && ['dashboard', 'plan', 'cases', 'execute', 'bugs', 'knowledge', 'activity', 'settings'].includes(saved)) {
       return saved;
     }
     return 'dashboard';
@@ -159,21 +168,23 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [testCases, setTestCases] = useState<TestCase[]>([]);
   const [testPlanContent, setTestPlanContent] = useState('');
+  const [testPlanTitle, setTestPlanTitle] = useState('');
+  const [showUploadModal, setShowUploadModal] = useState(false);
   const [message, setMessage] = useState({ text: '', type: '' });
 
-  // Jira Integration States
+  // Jira Integration States (token stored securely in backend encrypted vault, never localStorage)
   const [jiraUrl, setJiraUrl] = useState(localStorage.getItem('jira_url') || '');
   const [jiraProjectKey, setJiraProjectKey] = useState(localStorage.getItem('jira_project_key') || '');
   const [jiraUsername, setJiraUsername] = useState(localStorage.getItem('jira_username') || '');
-  const [jiraToken, setJiraToken] = useState(localStorage.getItem('jira_token') || '');
+  const [jiraToken, setJiraToken] = useState('');
   const [jiraStatus, setJiraStatus] = useState<'idle' | 'testing' | 'valid' | 'invalid'>('idle');
   const [jiraErrorMsg, setJiraErrorMsg] = useState('');
   const [showJiraModal, setShowJiraModal] = useState(false);
 
-  // Azure DevOps (ADO) Integration States
+  // Azure DevOps (ADO) Integration States (PAT stored securely in backend encrypted vault, never localStorage)
   const [adoOrgUrl, setAdoOrgUrl] = useState(localStorage.getItem('ado_org_url') || '');
   const [adoProject, setAdoProject] = useState(localStorage.getItem('ado_project') || '');
-  const [adoPat, setAdoPat] = useState(localStorage.getItem('ado_pat') || '');
+  const [adoPat, setAdoPat] = useState('');
   const [adoStatus, setAdoStatus] = useState<'idle' | 'testing' | 'valid' | 'invalid'>('idle');
   const [adoErrorMsg, setAdoErrorMsg] = useState('');
 
@@ -191,10 +202,31 @@ export default function App() {
     return 'groq';
   });
 
+  const [isAppearanceOpen, setIsAppearanceOpen] = useState(true);
   const [isProvidersOpen, setIsProvidersOpen] = useState(true);
   const [isWorkTrackingOpen, setIsWorkTrackingOpen] = useState(true);
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    const saved = localStorage.getItem('app_theme');
+    return saved === 'dark' ? 'dark' : 'light';
+  });
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
 
-  const [copilotKey, setCopilotKey] = useState(localStorage.getItem('copilot_key') || '');
+  React.useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('app_theme', theme);
+  }, [theme]);
+
+  // Auto-dismiss informational and success banner messages after 4 seconds
+  React.useEffect(() => {
+    if (!message.text || message.type === 'error') return;
+    const timer = setTimeout(() => {
+      setMessage({ text: '', type: '' });
+    }, 4000);
+    return () => clearTimeout(timer);
+  }, [message]);
+
+  const [copilotKey, setCopilotKey] = useState('');
   const [copilotEndpoint, setCopilotEndpoint] = useState(localStorage.getItem('copilot_endpoint') || 'https://models.inference.ai.azure.com');
   const [selectedCopilotModel, setSelectedCopilotModel] = useState(
     localStorage.getItem('copilot_model') || COPILOT_MODELS[0]
@@ -202,36 +234,169 @@ export default function App() {
   const [copilotStatus, setCopilotStatus] = useState<'idle' | 'testing' | 'valid' | 'invalid'>('idle');
   const [copilotErrorMsg, setCopilotErrorMsg] = useState('');
 
-  const [groqKey, setGroqKey] = useState(localStorage.getItem('groq_key') || '');
+  const [groqKey, setGroqKey] = useState('');
   const [groqStatus, setGroqStatus] = useState<'idle' | 'testing' | 'valid' | 'invalid'>('idle');
   const [selectedGroqModel, setSelectedGroqModel] = useState(
     localStorage.getItem('groq_model') || GROQ_MODELS[0]
   );
 
-  const [openaiKey, setOpenaiKey] = useState(localStorage.getItem('openai_key') || '');
+  const [openaiKey, setOpenaiKey] = useState('');
   const [openaiStatus, setOpenaiStatus] = useState<'idle' | 'testing' | 'valid' | 'invalid'>('idle');
   const [selectedOpenaiModel, setSelectedOpenaiModel] = useState(
     localStorage.getItem('openai_model') || OPENAI_MODELS[0]
   );
 
-  const [anthropicKey, setAnthropicKey] = useState(localStorage.getItem('anthropic_key') || '');
+  const [anthropicKey, setAnthropicKey] = useState('');
   const [anthropicStatus, setAnthropicStatus] = useState<'idle' | 'testing' | 'valid' | 'invalid'>('idle');
   const [selectedAnthropicModel, setSelectedAnthropicModel] = useState(
     localStorage.getItem('anthropic_model') || ANTHROPIC_MODELS[0]
   );
 
-  const [geminiKey, setGeminiKey] = useState(localStorage.getItem('gemini_key') || '');
-  const [geminiStatus, setGeminiStatus] = useState<'idle' | 'testing' | 'valid' | 'invalid'>('idle');
-  const [selectedGeminiModel, setSelectedGeminiModel] = useState(
-    localStorage.getItem('gemini_model') || GEMINI_MODELS[0]
-  );
+  // Encrypted backend vault status (only masked hints + boolean flags ever reach the browser)
+  const [vaultStatus, setVaultStatus] = useState({
+    groqKeyConfigured: false,
+    groqKeyHint: '',
+    copilotKeyConfigured: false,
+    copilotKeyHint: '',
+    openaiKeyConfigured: false,
+    openaiKeyHint: '',
+    anthropicKeyConfigured: false,
+    anthropicKeyHint: '',
+    jiraTokenConfigured: false,
+    jiraTokenHint: '',
+    adoPatConfigured: false,
+    adoPatHint: ''
+  });
 
-  const [ollamaModel, setOllamaModel] = useState('llama3');
-  const [ollamaStatus, setOllamaStatus] = useState<'idle' | 'testing' | 'valid' | 'invalid'>('idle');
+  const applyVaultStatus = (data: any) => {
+    if (!data) return;
+    setVaultStatus({
+      groqKeyConfigured: Boolean(data.groqKeyConfigured),
+      groqKeyHint: data.groqKeyHint || '',
+      copilotKeyConfigured: Boolean(data.copilotKeyConfigured),
+      copilotKeyHint: data.copilotKeyHint || '',
+      openaiKeyConfigured: Boolean(data.openaiKeyConfigured),
+      openaiKeyHint: data.openaiKeyHint || '',
+      anthropicKeyConfigured: Boolean(data.anthropicKeyConfigured),
+      anthropicKeyHint: data.anthropicKeyHint || '',
+      jiraTokenConfigured: Boolean(data.jiraTokenConfigured),
+      jiraTokenHint: data.jiraTokenHint || '',
+      adoPatConfigured: Boolean(data.adoPatConfigured),
+      adoPatHint: data.adoPatHint || ''
+    });
+    if (data.jiraUrl) setJiraUrl(data.jiraUrl);
+    if (data.jiraProjectKey) setJiraProjectKey(data.jiraProjectKey);
+    if (data.jiraUsername) setJiraUsername(data.jiraUsername);
+    if (data.adoOrgUrl) setAdoOrgUrl(data.adoOrgUrl);
+    if (data.adoProject) setAdoProject(data.adoProject);
+    if (data.copilotEndpoint) setCopilotEndpoint(data.copilotEndpoint);
+  };
+
+  const persistToVault = async (updates: Record<string, string | null | undefined>) => {
+    try {
+      const res = await apiFetch('/api/secrets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updates)
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        applyVaultStatus(data);
+      }
+    } catch {
+      // ignore if backend temporarily offline
+    }
+  };
+
+  // One-time migration: move any legacy plaintext keys out of browser localStorage into backend encrypted vault
+  React.useEffect(() => {
+    (async () => {
+      try {
+        const legacyPayload: Record<string, string> = {};
+        const legacyMap: Array<[string, string]> = [
+          ['groq_key', 'groqKey'],
+          ['copilot_key', 'copilotKey'],
+          ['copilot_endpoint', 'copilotEndpoint'],
+          ['openai_key', 'openaiKey'],
+          ['anthropic_key', 'anthropicKey'],
+          ['jira_url', 'jiraUrl'],
+          ['jira_project_key', 'jiraProjectKey'],
+          ['jira_username', 'jiraUsername'],
+          ['jira_token', 'jiraToken'],
+          ['ado_org_url', 'adoOrgUrl'],
+          ['ado_project', 'adoProject'],
+          ['ado_pat', 'adoPat']
+        ];
+        for (const [lsKey, vaultKey] of legacyMap) {
+          const val = localStorage.getItem(lsKey);
+          if (val && val.trim()) legacyPayload[vaultKey] = val.trim();
+        }
+        if (Object.keys(legacyPayload).length > 0) {
+          const migRes = await apiFetch('/api/secrets', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(legacyPayload)
+          });
+          if (migRes.ok) {
+            const data = await migRes.json();
+            applyVaultStatus(data);
+            // Purge all secret tokens/keys from browser localStorage immediately
+            ['groq_key', 'copilot_key', 'openai_key', 'anthropic_key', 'gemini_key', 'jira_token', 'ado_pat'].forEach(k =>
+              localStorage.removeItem(k)
+            );
+            return;
+          }
+        }
+        // Always purge any leftover plaintext secret keys from localStorage
+        ['groq_key', 'copilot_key', 'openai_key', 'anthropic_key', 'gemini_key', 'jira_token', 'ado_pat'].forEach(k =>
+          localStorage.removeItem(k)
+        );
+        const statusRes = await apiFetch('/api/secrets/status');
+        if (statusRes.ok) {
+          const data = await statusRes.json();
+          applyVaultStatus(data);
+        }
+      } catch {
+        // backend may still be starting
+      }
+    })();
+  }, []);
 
   const [executionResults, setExecutionResults] = useState<Record<string, any>>(
     JSON.parse(localStorage.getItem('execution_results') || '{}')
   );
+  const [executionDetails, setExecutionDetails] = useState<Record<string, TestExecutionDetail>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem('playwright_execution_details') || '{}');
+    } catch {
+      return {};
+    }
+  });
+
+  const handleSaveExecutionDetail = (tcId: string, detail: TestExecutionDetail) => {
+    setExecutionDetails(prev => {
+      const next = { ...prev, [tcId]: detail };
+      try {
+        localStorage.setItem('playwright_execution_details', JSON.stringify(next));
+      } catch {
+        // If localStorage is near quota, trim optional large script fields and retry
+        try {
+          const compact: Record<string, TestExecutionDetail> = {};
+          for (const [k, v] of Object.entries(next)) {
+            const { script: _omit, ...rest } = v;
+            compact[k] = rest;
+          }
+          localStorage.setItem('playwright_execution_details', JSON.stringify(compact));
+        } catch {}
+      }
+      return next;
+    });
+  };
+
+  const handleClearExecutionDetails = () => {
+    setExecutionDetails({});
+    localStorage.removeItem('playwright_execution_details');
+  };
 
   // Shared Test Data, Target URL, and Valid Credentials (blank until entered by user; remembered in current session across Create -> Execute)
   const [automationTargetUrl, setAutomationTargetUrl] = useState<string>('');
@@ -261,17 +426,47 @@ export default function App() {
     );
   };
 
+  const handleDeleteTestCase = (tcId: string) => {
+    setTestCases(prev => prev.filter(tc => tc.id !== tcId));
+    setExecutionResults(prev => {
+      const next = { ...prev };
+      delete next[tcId];
+      localStorage.setItem('execution_results', JSON.stringify(next));
+      return next;
+    });
+  };
+
   const getActiveLlmConfig = () => {
     if (provider === 'copilot') {
-      return { model: selectedCopilotModel, apiKey: copilotKey, endpoint: copilotEndpoint };
+      return {
+        model: selectedCopilotModel,
+        apiKey: copilotKey,
+        configured: Boolean(copilotKey || vaultStatus.copilotKeyConfigured),
+        endpoint: copilotEndpoint
+      };
     }
     if (provider === 'openai') {
-      return { model: selectedOpenaiModel, apiKey: openaiKey, endpoint: '' };
+      return {
+        model: selectedOpenaiModel,
+        apiKey: openaiKey,
+        configured: Boolean(openaiKey || vaultStatus.openaiKeyConfigured),
+        endpoint: ''
+      };
     }
     if (provider === 'anthropic') {
-      return { model: selectedAnthropicModel, apiKey: anthropicKey, endpoint: '' };
+      return {
+        model: selectedAnthropicModel,
+        apiKey: anthropicKey,
+        configured: Boolean(anthropicKey || vaultStatus.anthropicKeyConfigured),
+        endpoint: ''
+      };
     }
-    return { model: selectedGroqModel, apiKey: groqKey, endpoint: '' };
+    return {
+      model: selectedGroqModel,
+      apiKey: groqKey,
+      configured: Boolean(groqKey || vaultStatus.groqKeyConfigured),
+      endpoint: ''
+    };
   };
 
   const handleBoardBatchComplete = (cases: TestCase[], _combinedContext: string, batchTitle: string, isNewBatch = false) => {
@@ -280,13 +475,13 @@ export default function App() {
       id: `TC_${String(idx + 1).padStart(3, '0')}`
     }));
     setTestCases(sequentialCases);
-    setTestPlanContent('');
 
     const freshResults: Record<string, any> = {};
     sequentialCases.forEach(tc => {
       freshResults[tc.id] = 'Not Started';
     });
     setExecutionResults(freshResults);
+    setExecutionDetails({});
     localStorage.setItem('execution_results', JSON.stringify(freshResults));
     localStorage.removeItem('playwright_execution_details');
 
@@ -320,7 +515,7 @@ export default function App() {
 
   const handleFilePlanGenerated = (planMarkdown: string, title: string) => {
     setTestPlanContent(planMarkdown);
-    setTestCases([]);
+    setTestPlanTitle(title || 'AI Generated Test Plan');
     setHistory(prev => [
       {
         type: 'plan',
@@ -339,13 +534,13 @@ export default function App() {
     try {
       const formData = new FormData();
       formData.append('file', file);
-      const res = await fetch('http://localhost:3001/api/automation/upload-attachment', {
+      const res = await apiFetch('/api/automation/upload-attachment', {
         method: 'POST',
         body: formData
       });
       const data = await res.json();
-      if (res.ok && data.success && data.filePath) {
-        handleTestDataChange(tcId, fieldKey, data.filePath);
+      if (res.ok && data.success && (data.uploadId || data.filePath)) {
+        handleTestDataChange(tcId, fieldKey, data.uploadId || data.filePath);
         setFileNamesMap(prev => ({
           ...prev,
           [tcId]: { ...(prev[tcId] || {}), [fieldKey]: `${data.fileName} (${(data.size / 1024).toFixed(1)} KB)` }
@@ -385,12 +580,7 @@ export default function App() {
     });
   };
 
-  interface HistoryItem {
-    type: 'plan' | 'cases';
-    title: string;
-    count: number;
-    timestamp: string;
-  }
+  type HistoryItem = ActivityLogItem;
 
   const [history, setHistory] = useState<HistoryItem[]>(() => {
     const saved = localStorage.getItem('generation_history');
@@ -414,18 +604,21 @@ export default function App() {
   }, [selectedGroqModel]);
 
   const handleTestGroq = async () => {
-    if (!groqKey) return;
+    if (!groqKey && !vaultStatus.groqKeyConfigured) return;
     setGroqStatus('testing');
     try {
-      const res = await fetch('http://localhost:3001/api/test-groq', {
+      const res = await apiFetch('/api/test-groq', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ apiKey: groqKey }),
+        body: JSON.stringify({ apiKey: groqKey || undefined }),
       });
       const data = await res.json();
       if (res.ok && data.success) {
         setGroqStatus('valid');
-        localStorage.setItem('groq_key', groqKey);
+        if (groqKey) {
+          await persistToVault({ groqKey });
+          setGroqKey('');
+        }
       } else {
         setGroqStatus('invalid');
       }
@@ -435,15 +628,15 @@ export default function App() {
   };
 
   const handleTestCopilot = async () => {
-    if (!copilotKey) return;
+    if (!copilotKey && !vaultStatus.copilotKeyConfigured) return;
     setCopilotStatus('testing');
     setCopilotErrorMsg('');
     try {
-      const res = await fetch('http://localhost:3001/api/test-copilot', {
+      const res = await apiFetch('/api/test-copilot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          apiKey: copilotKey,
+          apiKey: copilotKey || undefined,
           endpoint: copilotEndpoint,
           model: selectedCopilotModel
         }),
@@ -451,7 +644,11 @@ export default function App() {
       const data = await res.json();
       if (res.ok && data.success) {
         setCopilotStatus('valid');
-        localStorage.setItem('copilot_key', copilotKey);
+        await persistToVault({
+          ...(copilotKey ? { copilotKey } : {}),
+          copilotEndpoint
+        });
+        if (copilotKey) setCopilotKey('');
         localStorage.setItem('copilot_endpoint', copilotEndpoint);
         localStorage.setItem('copilot_model', selectedCopilotModel);
       } else {
@@ -465,18 +662,21 @@ export default function App() {
   };
 
   const handleTestOpenAI = async () => {
-    if (!openaiKey) return;
+    if (!openaiKey && !vaultStatus.openaiKeyConfigured) return;
     setOpenaiStatus('testing');
     try {
-      const res = await fetch('http://localhost:3001/api/test-openai', {
+      const res = await apiFetch('/api/generate/test-openai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ apiKey: openaiKey }),
+        body: JSON.stringify({ apiKey: openaiKey || undefined }),
       });
       const data = await res.json();
       if (res.ok && data.success) {
         setOpenaiStatus('valid');
-        localStorage.setItem('openai_key', openaiKey);
+        if (openaiKey) {
+          await persistToVault({ openaiKey });
+          setOpenaiKey('');
+        }
       } else {
         setOpenaiStatus('invalid');
       }
@@ -486,62 +686,26 @@ export default function App() {
   };
 
   const handleTestAnthropic = async () => {
-    if (!anthropicKey) return;
+    if (!anthropicKey && !vaultStatus.anthropicKeyConfigured) return;
     setAnthropicStatus('testing');
     try {
-      const res = await fetch('http://localhost:3001/api/test-anthropic', {
+      const res = await apiFetch('/api/generate/test-anthropic', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ apiKey: anthropicKey }),
+        body: JSON.stringify({ apiKey: anthropicKey || undefined }),
       });
       const data = await res.json();
       if (res.ok && data.success) {
         setAnthropicStatus('valid');
-        localStorage.setItem('anthropic_key', anthropicKey);
+        if (anthropicKey) {
+          await persistToVault({ anthropicKey });
+          setAnthropicKey('');
+        }
       } else {
         setAnthropicStatus('invalid');
       }
     } catch {
       setAnthropicStatus('invalid');
-    }
-  };
-
-  const handleTestGemini = async () => {
-    if (!geminiKey) return;
-    setGeminiStatus('testing');
-    try {
-      const res = await fetch('http://localhost:3001/api/test-gemini', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ apiKey: geminiKey }),
-      });
-      const data = await res.json();
-      if (res.ok && data.success) {
-        setGeminiStatus('valid');
-        localStorage.setItem('gemini_key', geminiKey);
-      } else {
-        setGeminiStatus('invalid');
-      }
-    } catch {
-      setGeminiStatus('invalid');
-    }
-  };
-
-  const handleTestOllama = async () => {
-    setOllamaStatus('testing');
-    try {
-      const res = await fetch('http://localhost:3001/api/test-ollama', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
-      });
-      const data = await res.json();
-      if (res.ok && data.success) {
-        setOllamaStatus('valid');
-      } else {
-        setOllamaStatus('invalid');
-      }
-    } catch {
-      setOllamaStatus('invalid');
     }
   };
 
@@ -558,28 +722,12 @@ export default function App() {
   }, [activeMenu]);
 
   React.useEffect(() => {
-    localStorage.setItem('openai_key', openaiKey);
-  }, [openaiKey]);
-
-  React.useEffect(() => {
     localStorage.setItem('openai_model', selectedOpenaiModel);
   }, [selectedOpenaiModel]);
 
   React.useEffect(() => {
-    localStorage.setItem('anthropic_key', anthropicKey);
-  }, [anthropicKey]);
-
-  React.useEffect(() => {
     localStorage.setItem('anthropic_model', selectedAnthropicModel);
   }, [selectedAnthropicModel]);
-
-  React.useEffect(() => {
-    localStorage.setItem('gemini_key', geminiKey);
-  }, [geminiKey]);
-
-  React.useEffect(() => {
-    localStorage.setItem('gemini_model', selectedGeminiModel);
-  }, [selectedGeminiModel]);
 
   React.useEffect(() => {
     localStorage.setItem('jira_url', jiraUrl);
@@ -620,14 +768,14 @@ export default function App() {
       setJiraStoryPreview(null);
       setJiraFetchError('');
       try {
-        const res = await fetch('http://localhost:3001/api/ado-workitem', {
+        const res = await apiFetch('/api/ado-workitem', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             id: adoId,
             orgUrl: adoOrgUrl,
             project: adoProject,
-            pat: adoPat
+            pat: adoPat || undefined
           })
         });
         const data = await res.json();
@@ -657,14 +805,14 @@ export default function App() {
       setJiraStoryPreview(null);
       setJiraFetchError('');
       try {
-        const res = await fetch('http://localhost:3001/api/jira-story-details', {
+        const res = await apiFetch('/api/jira-story-details', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             issueKey: key,
             url: jiraUrl,
             username: jiraUsername,
-            token: jiraToken
+            token: jiraToken || undefined
           })
         });
         const data = await res.json();
@@ -710,10 +858,10 @@ export default function App() {
           const adoId = extractAdoId(raw);
           if (adoId) {
             try {
-              const res = await fetch('http://localhost:3001/api/ado-workitem', {
+              const res = await apiFetch('/api/ado-workitem', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ id: adoId, orgUrl: adoOrgUrl, project: adoProject, pat: adoPat })
+                body: JSON.stringify({ id: adoId, orgUrl: adoOrgUrl, project: adoProject, pat: adoPat || undefined })
               });
               const data = await res.json();
               if (res.ok && data.success && data.workItem) {
@@ -728,14 +876,14 @@ export default function App() {
             const key = extractJiraKey(raw);
             if (key) {
               try {
-                const res = await fetch('http://localhost:3001/api/jira-story-details', {
+                const res = await apiFetch('/api/jira-story-details', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({
                     issueKey: key,
                     url: jiraUrl,
                     username: jiraUsername,
-                    token: jiraToken
+                    token: jiraToken || undefined
                   })
                 });
                 const data = await res.json();
@@ -771,38 +919,17 @@ export default function App() {
       }
       if (uploadedFile) formData.append('file', uploadedFile);
 
-      let currentModel = ollamaModel;
-      let currentKey = '';
-      let currentEndpoint = '';
-
-      if (provider === 'copilot') {
-        currentModel = selectedCopilotModel;
-        currentKey = copilotKey;
-        currentEndpoint = copilotEndpoint;
-      } else if (provider === 'groq') {
-        currentModel = selectedGroqModel;
-        currentKey = groqKey;
-      } else if (provider === 'openai') {
-        currentModel = selectedOpenaiModel;
-        currentKey = openaiKey;
-      } else if (provider === 'anthropic') {
-        currentModel = selectedAnthropicModel;
-        currentKey = anthropicKey;
-      } else if (provider === 'gemini') {
-        currentModel = selectedGeminiModel;
-        currentKey = geminiKey;
-      }
-
-      formData.append('model', currentModel);
+      const activeLlm = getActiveLlmConfig();
+      formData.append('model', activeLlm.model);
       formData.append('provider', provider);
-      if (currentKey) formData.append('apiKey', currentKey);
-      if (currentEndpoint) formData.append('endpoint', currentEndpoint);
+      if (activeLlm.apiKey) formData.append('apiKey', activeLlm.apiKey);
+      if (activeLlm.endpoint) formData.append('endpoint', activeLlm.endpoint);
       formData.append('type', activeMenu);
 
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 60000); // 60s timeout
 
-      const res = await fetch('http://localhost:3001/api/generate', {
+      const res = await apiFetch('/api/generate', {
         method: 'POST',
         body: formData,
         signal: controller.signal
@@ -814,7 +941,7 @@ export default function App() {
       let count = 0;
       if (activeMenu === 'plan') {
         setTestPlanContent(data.testPlan);
-        setTestCases([]);
+        setTestPlanTitle(storyId || (uploadedFile ? uploadedFile.name : 'AI Generated Test Plan'));
         count = 1;
       } else {
         // Re-index test cases sequentially with TC_ prefix
@@ -823,7 +950,6 @@ export default function App() {
           id: `TC_${String(idx + 1).padStart(3, '0')}`
         }));
         setTestCases(sequentialCases);
-        setTestPlanContent('');
         count = sequentialCases.length;
 
         // Reset execution statuses, details, credentials, and test data (stay blank until user enters them)
@@ -832,6 +958,7 @@ export default function App() {
           freshResults[tc.id] = 'Not Started';
         });
         setExecutionResults(freshResults);
+        setExecutionDetails({});
         localStorage.setItem('execution_results', JSON.stringify(freshResults));
         localStorage.removeItem('playwright_execution_details');
 
@@ -890,7 +1017,7 @@ export default function App() {
     setUploadLoading(true);
     setShowJiraModal(false);
     try {
-      const res = await fetch('http://localhost:3001/api/upload-cases', {
+      const res = await apiFetch('/api/upload-jira', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -917,28 +1044,108 @@ export default function App() {
     }
   };
 
-  const handleRefresh = () => {
-    setStoryId('');
-    setInstructions('');
-    setUploadedFile(null);
-    setTestCases([]);
-    setTestPlanContent('');
-    setExecutionResults({});
-    setTestDataMap({});
-    setFileNamesMap({});
-    setAutomationTargetUrl('');
-    setValidCredentials({ username: '', password: '' });
-    localStorage.removeItem('execution_results');
-    localStorage.removeItem('playwright_execution_details');
-    localStorage.removeItem('playwright_test_data');
-    localStorage.removeItem('automation_target_url');
-    localStorage.removeItem('automation_valid_credentials');
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    setTimeout(() => setRefreshing(false), 500);
     setMessage({ text: '', type: '' });
-    setActivePanel('file');
-    setJiraFetchStatus('idle');
-    setJiraStoryPreview(null);
-    setJiraFetchError('');
-    // activeMenu is NOT changed, ensuring focus remains on current screen
+
+    if (activeMenu === 'cases' || activeMenu === 'plan') {
+      setStoryId('');
+      setInstructions('');
+      setUploadedFile(null);
+      setTestCases([]);
+      setTestPlanContent('');
+      setTestPlanTitle('');
+      setExecutionResults({});
+      setExecutionDetails({});
+      setTestDataMap({});
+      setFileNamesMap({});
+      setAutomationTargetUrl('');
+      setValidCredentials({ username: '', password: '' });
+      localStorage.removeItem('execution_results');
+      localStorage.removeItem('playwright_execution_details');
+      localStorage.removeItem('playwright_test_data');
+      localStorage.removeItem('automation_target_url');
+      localStorage.removeItem('automation_valid_credentials');
+      setActivePanel('file');
+      setIsJiraAdoOpen(true);
+      setIsUploadOpen(false);
+      setIsInstructionsOpen(false);
+      setJiraFetchStatus('idle');
+      setJiraStoryPreview(null);
+      setJiraFetchError('');
+      apiFetch('/api/automation/clear-session', { method: 'POST' }).catch(() => {});
+      setRefreshKey(k => k + 1);
+      setMessage({ text: 'Screen refreshed.', type: 'info' });
+      return;
+    }
+
+    if (activeMenu === 'execute') {
+      const reset: Record<string, any> = {};
+      testCases.forEach(tc => { reset[tc.id] = 'Not Started'; });
+      setExecutionResults(reset);
+      setExecutionDetails({});
+      setTestCases(prev => prev.map(tc => ({ ...tc, actualResult: '' })));
+      setTestDataMap({});
+      setFileNamesMap({});
+      setAutomationTargetUrl('');
+      setValidCredentials({ username: '', password: '' });
+      localStorage.setItem('execution_results', JSON.stringify(reset));
+      localStorage.removeItem('playwright_execution_details');
+      localStorage.removeItem('playwright_test_data');
+      localStorage.removeItem('automation_target_url');
+      localStorage.removeItem('automation_valid_credentials');
+      apiFetch('/api/automation/clear-session', { method: 'POST' }).catch(() => {});
+      setRefreshKey(k => k + 1);
+      setMessage({ text: 'Execution screen reset — all statuses set to Not Started.', type: 'info' });
+      return;
+    }
+
+    if (activeMenu === 'bugs') {
+      setRefreshKey(k => k + 1);
+      try {
+        const res = await apiFetch('/api/secrets/status');
+        if (res.ok) applyVaultStatus(await res.json());
+      } catch {}
+      setMessage({ text: 'Bug tracker screen refreshed.', type: 'info' });
+      return;
+    }
+
+    if (activeMenu === 'knowledge') {
+      setRefreshKey(k => k + 1);
+      setMessage({ text: 'Knowledge Base reloaded from storage.', type: 'info' });
+      return;
+    }
+
+    if (activeMenu === 'activity') {
+      setRefreshKey(k => k + 1);
+      setMessage({ text: 'Activity logs refreshed.', type: 'info' });
+      return;
+    }
+
+    if (activeMenu === 'settings') {
+      setGroqKey('');
+      setCopilotKey('');
+      setOpenaiKey('');
+      setAnthropicKey('');
+      setJiraToken('');
+      setAdoPat('');
+      setGroqStatus('idle');
+      setCopilotStatus('idle');
+      setCopilotErrorMsg('');
+      setOpenaiStatus('idle');
+      setAnthropicStatus('idle');
+      setJiraStatus('idle');
+      setJiraErrorMsg('');
+      setAdoStatus('idle');
+      setAdoErrorMsg('');
+      try {
+        const res = await apiFetch('/api/secrets/status');
+        if (res.ok) applyVaultStatus(await res.json());
+      } catch {}
+      setRefreshKey(k => k + 1);
+      setMessage({ text: 'Settings refreshed from secure backend vault.', type: 'info' });
+    }
   };
 
   const handleDownload = () => {
@@ -959,15 +1166,15 @@ export default function App() {
                   })
                   .join(' | ');
             return [
-              `"${(tc.id || '').replace(/"/g, '""')}"`,
-              `"${(tc.summary || '').replace(/"/g, '""')}"`,
-              `"${(tc.preconditions || '').replace(/"/g, '""')}"`,
-              `"${(tc.testSteps || '').replace(/"/g, '""')}"`,
-              `"${testDataStr.replace(/"/g, '""')}"`,
-              `"${(tc.expectedResult || '').replace(/"/g, '""')}"`,
-              `"${(tc.actualResult || '').replace(/"/g, '""')}"`,
-              `"${(tc.testType || '').replace(/"/g, '""')}"`,
-              `"${(tc.category || '').replace(/"/g, '""')}"`
+              `"${sanitizeSpreadsheetCell(tc.id || '').replace(/"/g, '""')}"`,
+              `"${sanitizeSpreadsheetCell(tc.summary || '').replace(/"/g, '""')}"`,
+              `"${sanitizeSpreadsheetCell(tc.preconditions || '').replace(/"/g, '""')}"`,
+              `"${sanitizeSpreadsheetCell(tc.testSteps || '').replace(/"/g, '""')}"`,
+              `"${sanitizeSpreadsheetCell(testDataStr).replace(/"/g, '""')}"`,
+              `"${sanitizeSpreadsheetCell(tc.expectedResult || '').replace(/"/g, '""')}"`,
+              `"${sanitizeSpreadsheetCell(tc.actualResult || '').replace(/"/g, '""')}"`,
+              `"${sanitizeSpreadsheetCell(tc.testType || '').replace(/"/g, '""')}"`,
+              `"${sanitizeSpreadsheetCell(tc.category || '').replace(/"/g, '""')}"`
             ].join(',');
           })
         ].join('\n');
@@ -1053,12 +1260,20 @@ export default function App() {
             <Database size={20} /> Knowledge Base (RAG)
           </button>
           <button 
+            className={`menu-item ${activeMenu === 'activity' ? 'active' : ''}`}
+            onClick={() => setActiveMenu('activity')}
+          >
+            <Activity size={20} /> Activity Logs
+          </button>
+        </nav>
+        <div className="sidebar-footer">
+          <button 
             className={`menu-item ${activeMenu === 'settings' ? 'active' : ''}`}
             onClick={() => setActiveMenu('settings')}
           >
             <Settings size={20} /> Settings
           </button>
-        </nav>
+        </div>
       </aside>
 
       <main className="main-content">
@@ -1071,6 +1286,7 @@ export default function App() {
                  : activeMenu === 'execute' ? 'Execute Test Cases'
                  : activeMenu === 'bugs' ? 'Create Bugs'
                  : activeMenu === 'knowledge' ? 'Knowledge Base (RAG)'
+                 : activeMenu === 'activity' ? 'Activity Logs'
                  : 'Create Test Cases'}
               </h1>
               <p>
@@ -1078,29 +1294,134 @@ export default function App() {
                  : activeMenu === 'execute' ? 'Run and manage execution of your generated test cases.'
                  : activeMenu === 'bugs' ? 'Report and track software defects in Jira or Azure DevOps.'
                  : activeMenu === 'knowledge' ? 'Manage reference documents, company QA guidelines, and historical bugs to augment test generation.'
+                 : activeMenu === 'activity' ? 'Track all generated Test Plans, Test Cases, and ADO/JIRA uploads across sessions.'
+                 : activeMenu === 'plan' ? 'Leverage AI to automatically generate comprehensive test plans from Jira, ADO, or requirements.'
                  : 'Leverage AI to automatically generate comprehensive test scenarios from Jira, ADO, or requirements.'}
               </p>
             </div>
             <button 
+              type="button"
               className="btn btn-secondary" 
               onClick={handleRefresh} 
               title="Refresh Screen"
               style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 16px' }}
             >
-              <RefreshCw size={18} />
+              <RefreshCw size={18} className={refreshing ? 'animate-spin' : ''} />
               <span>Refresh</span>
             </button>
           </div>
         )}
 
         {message.text && (
-          <div style={{ marginBottom: 24, padding: 16, borderRadius: 8, background: message.type === 'error' ? '#fdecea' : message.type === 'success' ? '#eafdf1' : '#eaf4fd', color: message.type === 'error' ? '#c0392b' : message.type === 'success' ? '#27ae60' : '#2980b9' }}>
-            {message.text}
+          <div
+            className={`alert-banner ${
+              message.type === 'error'
+                ? 'alert-error'
+                : message.type === 'success'
+                ? 'alert-success'
+                : 'alert-info'
+            }`}
+          >
+            <span>{message.text}</span>
+            <button
+              type="button"
+              className="alert-dismiss"
+              onClick={() => setMessage({ text: '', type: '' })}
+              aria-label="Dismiss message"
+              title="Dismiss"
+            >
+              <X size={16} />
+            </button>
           </div>
         )}
 
         {activeMenu === 'settings' ? (
           <div className="accordion">
+            {/* Panel 0: Appearance (Theme Mode) */}
+            <div className={`panel ${isAppearanceOpen ? 'expanded' : ''}`}>
+              <div className="panel-header" onClick={() => setIsAppearanceOpen(!isAppearanceOpen)}>
+                <div className="panel-title">
+                  {theme === 'dark' ? <Moon className="panel-icon" /> : <Sun className="panel-icon" />}
+                  Appearance (Display Mode)
+                </div>
+                <ChevronDown className="chevron" />
+              </div>
+              <div className="panel-body" style={{ maxHeight: isAppearanceOpen ? '600px' : '0' }}>
+                <p style={{ color: 'var(--muted)', marginBottom: 16, fontSize: '0.92rem' }}>
+                  Choose your preferred display theme. Your selection applies immediately across the entire application and is saved automatically.
+                </p>
+                <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+                  {[
+                    {
+                      id: 'light' as const,
+                      label: 'Light Mode',
+                      description: 'Bright, crisp interface for daytime work',
+                      icon: <Sun size={18} />
+                    },
+                    {
+                      id: 'dark' as const,
+                      label: 'Dark Mode',
+                      description: 'Low-glare dark interface for reduced eye strain',
+                      icon: <Moon size={18} />
+                    }
+                  ].map(option => {
+                    const isSelected = theme === option.id;
+                    return (
+                      <button
+                        key={option.id}
+                        type="button"
+                        onClick={() => {
+                          setTheme(option.id);
+                          setMessage({ text: `Switched to ${option.label}.`, type: 'info' });
+                        }}
+                        style={{
+                          flex: '1 1 220px',
+                          padding: '14px 18px',
+                          borderRadius: 10,
+                          border: `1.8px solid ${isSelected ? 'var(--primary)' : 'var(--border)'}`,
+                          background: isSelected ? 'rgba(75, 108, 183, 0.14)' : 'var(--surface)',
+                          color: isSelected ? 'var(--primary)' : 'var(--text)',
+                          cursor: 'pointer',
+                          transition: 'var(--transition)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 12,
+                          textAlign: 'left'
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                          <span
+                            style={{
+                              width: 36,
+                              height: 36,
+                              borderRadius: '50%',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              background: isSelected ? 'rgba(75, 108, 183, 0.2)' : 'var(--chip-bg)',
+                              color: isSelected ? 'var(--primary)' : 'var(--secondary)'
+                            }}
+                          >
+                            {option.icon}
+                          </span>
+                          <div>
+                            <div style={{ fontWeight: 600, fontSize: '0.95rem', color: isSelected ? 'var(--primary)' : 'var(--secondary)' }}>
+                              {option.label}
+                            </div>
+                            <div style={{ fontSize: '0.78rem', color: 'var(--muted)', marginTop: 2 }}>
+                              {option.description}
+                            </div>
+                          </div>
+                        </div>
+                        {isSelected && <CheckCircle2 size={18} color="var(--primary)" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
             {/* Panel 1: API Configuration (AI Providers) */}
             <div className={`panel ${isProvidersOpen ? 'expanded' : ''}`}>
               <div className="panel-header" onClick={() => setIsProvidersOpen(!isProvidersOpen)}>
@@ -1162,18 +1483,18 @@ export default function App() {
                         }}
                       />
                       <small style={{ color: 'var(--muted)', display: 'block', marginTop: 4 }}>
-                        Supports Azure OpenAI endpoints or GitHub Copilot / Azure AI Models (<code style={{ background: '#eee', padding: '2px 4px', borderRadius: 4 }}>https://models.inference.ai.azure.com</code>).
+                        Supports Azure OpenAI endpoints or GitHub Copilot / Azure AI Models (<code style={{ background: 'var(--code-bg)', padding: '2px 4px', borderRadius: 4 }}>https://models.inference.ai.azure.com</code>).
                       </small>
                     </div>
 
                     <div style={{ marginBottom: 24 }}>
                       <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>
-                        🔑 Copilot API Key / Token
+                        🔑 Copilot API Key / Token {vaultStatus.copilotKeyConfigured && <span style={{ color: '#27ae60', fontSize: '0.8rem', fontWeight: 600 }}>• Saved in encrypted vault ({vaultStatus.copilotKeyHint})</span>}
                       </label>
                       <div style={{ display: 'flex', gap: 12 }}>
                         <input 
                           type="password" 
-                          placeholder="Enter Azure OpenAI key or GitHub token..." 
+                          placeholder={vaultStatus.copilotKeyConfigured ? 'Enter new key to replace saved key...' : 'Enter Azure OpenAI key or GitHub token...'} 
                           value={copilotKey}
                           onChange={(e) => {
                             setCopilotKey(e.target.value);
@@ -1183,13 +1504,13 @@ export default function App() {
                         <button 
                           className="btn btn-primary"
                           onClick={handleTestCopilot}
-                          disabled={!copilotKey || copilotStatus === 'testing'}
+                          disabled={(!copilotKey && !vaultStatus.copilotKeyConfigured) || copilotStatus === 'testing'}
                         >
-                          {copilotStatus === 'testing' ? 'Testing...' : 'Test Connection'}
+                          {copilotStatus === 'testing' ? 'Testing...' : 'Test & Save'}
                         </button>
                       </div>
                       {copilotStatus === 'valid' && (
-                        <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Copilot connection successful!</p>
+                        <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Copilot connection successful & key saved securely!</p>
                       )}
                       {copilotStatus === 'invalid' && (
                         <p style={{ color: '#c0392b', marginTop: 8, fontSize: '0.9rem' }}>
@@ -1236,11 +1557,13 @@ export default function App() {
                 {provider === 'groq' && (
                   <>
                     <div style={{ marginBottom: 24 }}>
-                      <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🔑 Groq API Key</label>
+                      <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>
+                        🔑 Groq API Key {vaultStatus.groqKeyConfigured && <span style={{ color: '#27ae60', fontSize: '0.8rem', fontWeight: 600 }}>• Saved in encrypted vault ({vaultStatus.groqKeyHint})</span>}
+                      </label>
                       <div style={{ display: 'flex', gap: 12 }}>
                         <input 
                           type="password" 
-                          placeholder="gsk_..." 
+                          placeholder={vaultStatus.groqKeyConfigured ? 'Enter new key to replace saved key...' : 'gsk_...'} 
                           value={groqKey}
                           onChange={(e) => {
                             setGroqKey(e.target.value);
@@ -1250,12 +1573,12 @@ export default function App() {
                         <button 
                           className="btn btn-primary"
                           onClick={handleTestGroq}
-                          disabled={!groqKey || groqStatus === 'testing'}
+                          disabled={(!groqKey && !vaultStatus.groqKeyConfigured) || groqStatus === 'testing'}
                         >
-                          {groqStatus === 'testing' ? 'Testing...' : 'Test Connection'}
+                          {groqStatus === 'testing' ? 'Testing...' : 'Test & Save'}
                         </button>
                       </div>
-                      {groqStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Connection successful!</p>}
+                      {groqStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Connection successful & key saved securely!</p>}
                       {groqStatus === 'invalid' && <p style={{ color: '#c0392b', marginTop: 8, fontSize: '0.9rem' }}>✗ Invalid API key</p>}
                     </div>
                     <div style={{ marginBottom: 24 }}>
@@ -1275,11 +1598,13 @@ export default function App() {
                 {provider === 'openai' && (
                   <>
                     <div style={{ marginBottom: 24 }}>
-                      <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🔑 OpenAI API Key</label>
+                      <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>
+                        🔑 OpenAI API Key {vaultStatus.openaiKeyConfigured && <span style={{ color: '#27ae60', fontSize: '0.8rem', fontWeight: 600 }}>• Saved in encrypted vault ({vaultStatus.openaiKeyHint})</span>}
+                      </label>
                       <div style={{ display: 'flex', gap: 12 }}>
                         <input 
                           type="password" 
-                          placeholder="sk-..." 
+                          placeholder={vaultStatus.openaiKeyConfigured ? 'Enter new key to replace saved key...' : 'sk-...'} 
                           value={openaiKey}
                           onChange={(e) => {
                             setOpenaiKey(e.target.value);
@@ -1289,12 +1614,12 @@ export default function App() {
                         <button 
                           className="btn btn-primary"
                           onClick={handleTestOpenAI}
-                          disabled={!openaiKey || openaiStatus === 'testing'}
+                          disabled={(!openaiKey && !vaultStatus.openaiKeyConfigured) || openaiStatus === 'testing'}
                         >
-                          {openaiStatus === 'testing' ? 'Testing...' : 'Test Connection'}
+                          {openaiStatus === 'testing' ? 'Testing...' : 'Test & Save'}
                         </button>
                       </div>
-                      {openaiStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Connection successful!</p>}
+                      {openaiStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Connection successful & key saved securely!</p>}
                       {openaiStatus === 'invalid' && <p style={{ color: '#c0392b', marginTop: 8, fontSize: '0.9rem' }}>✗ Invalid API key</p>}
                     </div>
                     <div style={{ marginBottom: 24 }}>
@@ -1314,11 +1639,13 @@ export default function App() {
                 {provider === 'anthropic' && (
                   <>
                     <div style={{ marginBottom: 24 }}>
-                      <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>🔑 Anthropic API Key</label>
+                      <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, color: 'var(--secondary)' }}>
+                        🔑 Anthropic API Key {vaultStatus.anthropicKeyConfigured && <span style={{ color: '#27ae60', fontSize: '0.8rem', fontWeight: 600 }}>• Saved in encrypted vault ({vaultStatus.anthropicKeyHint})</span>}
+                      </label>
                       <div style={{ display: 'flex', gap: 12 }}>
                         <input 
                           type="password" 
-                          placeholder="sk-ant-..." 
+                          placeholder={vaultStatus.anthropicKeyConfigured ? 'Enter new key to replace saved key...' : 'sk-ant-...'} 
                           value={anthropicKey}
                           onChange={(e) => {
                             setAnthropicKey(e.target.value);
@@ -1328,12 +1655,12 @@ export default function App() {
                         <button 
                           className="btn btn-primary"
                           onClick={handleTestAnthropic}
-                          disabled={!anthropicKey || anthropicStatus === 'testing'}
+                          disabled={(!anthropicKey && !vaultStatus.anthropicKeyConfigured) || anthropicStatus === 'testing'}
                         >
-                          {anthropicStatus === 'testing' ? 'Testing...' : 'Test Connection'}
+                          {anthropicStatus === 'testing' ? 'Testing...' : 'Test & Save'}
                         </button>
                       </div>
-                      {anthropicStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Connection successful!</p>}
+                      {anthropicStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 8, fontSize: '0.9rem' }}>✓ Connection successful & key saved securely!</p>}
                       {anthropicStatus === 'invalid' && <p style={{ color: '#c0392b', marginTop: 8, fontSize: '0.9rem' }}>✗ Invalid API key</p>}
                     </div>
                     <div style={{ marginBottom: 24 }}>
@@ -1430,34 +1757,42 @@ export default function App() {
                       </p>
                     </div>
                     <div style={{ marginBottom: 14 }}>
-                      <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: '0.9rem' }}>API Token</label>
+                      <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: '0.9rem' }}>
+                        API Token {vaultStatus.jiraTokenConfigured && <span style={{ color: '#27ae60', fontSize: '0.78rem', fontWeight: 600 }}>• Saved in encrypted vault ({vaultStatus.jiraTokenHint})</span>}
+                      </label>
                       <div style={{ display: 'flex', gap: 10 }}>
                         <input
                           type="password"
-                          placeholder="Atlassian API Token"
+                          placeholder={vaultStatus.jiraTokenConfigured ? 'Enter new token to replace saved token...' : 'Atlassian API Token'}
                           value={jiraToken}
                           onChange={(e) => {
                             setJiraToken(e.target.value);
-                            localStorage.setItem('jira_token', e.target.value);
                             setJiraStatus('idle');
                           }}
                         />
                         <button
                           className="btn btn-primary"
                           onClick={async () => {
-                            if (!jiraUrl || !jiraUsername || !jiraToken) return;
+                            if (!jiraUrl || !jiraUsername || (!jiraToken && !vaultStatus.jiraTokenConfigured)) return;
                             setJiraStatus('testing');
                             setJiraErrorMsg('');
                             try {
-                              const res = await fetch('http://localhost:3001/api/test-jira', {
+                              const res = await apiFetch('/api/test-jira', {
                                 method: 'POST',
                                 headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ url: jiraUrl, username: jiraUsername, token: jiraToken })
+                                body: JSON.stringify({ url: jiraUrl, username: jiraUsername, token: jiraToken || undefined })
                               });
                               const data = await res.json();
                               if (res.ok && data.success) {
                                 setJiraStatus('valid');
                                 setJiraErrorMsg(data.message || 'Jira connection successful!');
+                                await persistToVault({
+                                  jiraUrl,
+                                  jiraProjectKey,
+                                  jiraUsername,
+                                  ...(jiraToken ? { jiraToken } : {})
+                                });
+                                if (jiraToken) setJiraToken('');
                               } else {
                                 setJiraStatus('invalid');
                                 setJiraErrorMsg(data.message || 'Connection failed');
@@ -1467,9 +1802,9 @@ export default function App() {
                               setJiraErrorMsg(err?.message || 'Connection failed');
                             }
                           }}
-                          disabled={!jiraUrl || !jiraUsername || !jiraToken || jiraStatus === 'testing'}
+                          disabled={!jiraUrl || !jiraUsername || (!jiraToken && !vaultStatus.jiraTokenConfigured) || jiraStatus === 'testing'}
                         >
-                          {jiraStatus === 'testing' ? 'Testing...' : 'Test Jira'}
+                          {jiraStatus === 'testing' ? 'Testing...' : 'Test & Save'}
                         </button>
                       </div>
                       {jiraStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 6, fontSize: '0.85rem' }}>✓ {jiraErrorMsg || 'Jira connection successful!'}</p>}
@@ -1509,33 +1844,40 @@ export default function App() {
                       />
                     </div>
                     <div style={{ marginBottom: 14 }}>
-                      <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: '0.9rem' }}>Personal Access Token (PAT)</label>
+                      <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: '0.9rem' }}>
+                        Personal Access Token (PAT) {vaultStatus.adoPatConfigured && <span style={{ color: '#27ae60', fontSize: '0.78rem', fontWeight: 600 }}>• Saved in encrypted vault ({vaultStatus.adoPatHint})</span>}
+                      </label>
                       <div style={{ display: 'flex', gap: 10 }}>
                         <input
                           type="password"
-                          placeholder="ADO PAT with Work Item read/write"
+                          placeholder={vaultStatus.adoPatConfigured ? 'Enter new PAT to replace saved PAT...' : 'ADO PAT with Work Item read/write'}
                           value={adoPat}
                           onChange={(e) => {
                             setAdoPat(e.target.value);
-                            localStorage.setItem('ado_pat', e.target.value);
                             setAdoStatus('idle');
                           }}
                         />
                         <button
                           className="btn btn-primary"
                           onClick={async () => {
-                            if (!adoOrgUrl || !adoPat) return;
+                            if (!adoOrgUrl || (!adoPat && !vaultStatus.adoPatConfigured)) return;
                             setAdoStatus('testing');
                             setAdoErrorMsg('');
                             try {
-                              const res = await fetch('http://localhost:3001/api/test-ado', {
+                              const res = await apiFetch('/api/test-ado', {
                                 method: 'POST',
                                 headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ orgUrl: adoOrgUrl, project: adoProject, pat: adoPat })
+                                body: JSON.stringify({ orgUrl: adoOrgUrl, project: adoProject, pat: adoPat || undefined })
                               });
                               const data = await res.json();
                               if (res.ok && data.success) {
                                 setAdoStatus('valid');
+                                await persistToVault({
+                                  adoOrgUrl,
+                                  adoProject,
+                                  ...(adoPat ? { adoPat } : {})
+                                });
+                                if (adoPat) setAdoPat('');
                               } else {
                                 setAdoStatus('invalid');
                                 setAdoErrorMsg(data.message || 'Connection failed');
@@ -1545,9 +1887,9 @@ export default function App() {
                               setAdoErrorMsg(err?.message || 'Connection failed');
                             }
                           }}
-                          disabled={!adoOrgUrl || !adoPat || adoStatus === 'testing'}
+                          disabled={!adoOrgUrl || (!adoPat && !vaultStatus.adoPatConfigured) || adoStatus === 'testing'}
                         >
-                          {adoStatus === 'testing' ? 'Testing...' : 'Test ADO'}
+                          {adoStatus === 'testing' ? 'Testing...' : 'Test & Save'}
                         </button>
                       </div>
                       {adoStatus === 'valid' && <p style={{ color: '#27ae60', marginTop: 6, fontSize: '0.85rem' }}>✓ ADO connection successful!</p>}
@@ -1564,95 +1906,397 @@ export default function App() {
               <h1>Welcome to <span>AI Powered Test Orchestrator</span></h1>
             </div>
 
-            <div className="dashboard-grid">
-              {/* Test Plan Chart */}
-              <div className="chart-card">
-                <div className="chart-header">
-                  <h3>Test Plans Created (2026)</h3>
-                </div>
-                <div className="chart-body">
-                  {(() => {
-                    const data = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'].map((m, i) => {
-                      const count = history.filter(h => h.type === 'plan' && new Date(h.timestamp).getMonth() === i && new Date(h.timestamp).getFullYear() === 2026).length;
-                      return { month: m, value: count };
-                    });
-                    const max = Math.max(...data.map(d => d.value), 5);
-                    return data.map(d => (
-                      <div key={d.month} className="bar-wrapper">
-                        <div className="bar" style={{ height: `${(d.value / max) * 100}%` }}>
-                          <span className="bar-value">{d.value}</span>
-                        </div>
-                        <span className="bar-label">{d.month}</span>
-                      </div>
-                    ));
-                  })()}
-                </div>
-                <div className="chart-footer">2026</div>
-              </div>
-
-              {/* Test Case Chart */}
-              <div className="chart-card">
-                <div className="chart-header">
-                  <h3>Test Cases Created (2026)</h3>
-                </div>
-                <div className="chart-body">
-                  {(() => {
-                    const data = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'].map((m, i) => {
-                      const count = history
-                        .filter(h => h.type === 'cases' && new Date(h.timestamp).getMonth() === i && new Date(h.timestamp).getFullYear() === 2026)
-                        .reduce((acc, h) => acc + h.count, 0);
-                      return { month: m, value: count };
-                    });
-                    const max = Math.max(...data.map(d => d.value), 20);
-                    return data.map(d => (
-                      <div key={d.month} className="bar-wrapper">
-                        <div className="bar" style={{ height: `${(d.value / max) * 100}%` }}>
-                          <span className="bar-value">{d.value}</span>
-                        </div>
-                        <span className="bar-label">{d.month}</span>
-                      </div>
-                    ));
-                  })()}
-                </div>
-                <div className="chart-footer">2026</div>
-              </div>
-            </div>
-
-            {/* History Table */}
+            {/* Test Cases Execution Status Matrix & Chart (Moved Above) */}
             <div className="history-card">
-              <h3 style={{ color: 'var(--secondary)', fontWeight: 700, marginBottom: 16 }}>Generation History</h3>
-              {history.length === 0 ? (
-                <p style={{ color: 'var(--muted)', textAlign: 'center', padding: '20px' }}>No history found. Start generating to see metrics!</p>
-              ) : (
-                <div className="history-list">
-                  {history.map((h, i) => (
-                    <div key={i} className="history-item">
-                      <div className="history-info">
-                        <span className="history-title">{h.title}</span>
-                        <span className="history-meta">
-                          {new Date(h.timestamp).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}
-                        </span>
+              {(() => {
+                const statusValues: string[] =
+                  testCases.length > 0
+                    ? testCases.map(tc => executionResults[tc.id] || 'Not Started')
+                    : Object.values(executionResults).map(v => String(v || 'Not Started'));
+
+                const statusMetrics = [
+                  {
+                    key: 'Pass',
+                    label: 'Pass',
+                    color: '#22c55e',
+                    bg: 'rgba(34, 197, 94, 0.14)',
+                    count: statusValues.filter(s => s === 'Pass').length,
+                    icon: <CheckCircle2 size={22} color="#22c55e" />
+                  },
+                  {
+                    key: 'Fail',
+                    label: 'Fail',
+                    color: '#ef4444',
+                    bg: 'rgba(239, 68, 68, 0.14)',
+                    count: statusValues.filter(s => s === 'Fail').length,
+                    icon: <XCircle size={22} color="#ef4444" />
+                  },
+                  {
+                    key: 'In Progress',
+                    label: 'In Progress',
+                    color: '#3b82f6',
+                    bg: 'rgba(59, 130, 246, 0.14)',
+                    count: statusValues.filter(s => s === 'In Progress').length,
+                    icon: <Loader2 size={22} color="#3b82f6" />
+                  },
+                  {
+                    key: 'Blocked',
+                    label: 'Blocked',
+                    color: '#f59e0b',
+                    bg: 'rgba(245, 158, 11, 0.14)',
+                    count: statusValues.filter(s => s === 'Blocked').length,
+                    icon: <AlertCircle size={22} color="#f59e0b" />
+                  },
+                  {
+                    key: 'Not Applicable',
+                    label: 'Not Applicable',
+                    color: '#94a3b8',
+                    bg: 'rgba(148, 163, 184, 0.16)',
+                    count: statusValues.filter(s => s === 'Not Applicable').length,
+                    icon: <MinusCircle size={22} color="#94a3b8" />
+                  }
+                ];
+
+                const notStartedCount = statusValues.filter(s => s === 'Not Started').length;
+                const trackedTotal = statusMetrics.reduce((acc, m) => acc + m.count, 0);
+                const grandTotal = statusValues.length;
+                const passRate = trackedTotal > 0 ? Math.round((statusMetrics[0].count / trackedTotal) * 100) : 0;
+
+                // SVG Donut Chart geometry
+                const radius = 72;
+                const circumference = 2 * Math.PI * radius;
+                let cumulativeOffset = 0;
+
+                return (
+                  <>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 14,
+                        marginBottom: 22
+                      }}
+                    >
+                      <div>
+                        <h3 style={{ color: 'var(--secondary)', fontWeight: 700, margin: 0, fontSize: '1.35rem' }}>
+                          Test Cases Execution Summary
+                        </h3>
+                        <p style={{ margin: '5px 0 0 0', fontSize: '0.96rem', color: 'var(--muted)' }}>
+                          Live distribution of Pass, Fail, In Progress, Blocked, and Not Applicable test cases
+                          {notStartedCount > 0 ? ` (${notStartedCount} Not Started)` : ''}.
+                        </p>
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
-                        <span style={{ fontWeight: 700, color: 'var(--secondary)' }}>{h.count} {h.type === 'plan' ? 'Plan' : 'Cases'}</span>
-                        <span className={`history-badge badge-${h.type}`}>{h.type}</span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                        <span
+                          style={{
+                            padding: '6px 14px',
+                            borderRadius: 18,
+                            fontSize: '0.92rem',
+                            fontWeight: 700,
+                            background: 'rgba(34, 197, 94, 0.14)',
+                            color: '#22c55e'
+                          }}
+                        >
+                          {passRate}% Pass Rate
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => setActiveMenu('execute')}
+                          disabled={testCases.length === 0}
+                          title={testCases.length === 0 ? 'No test cases available to execute' : 'Open Execute Test Cases'}
+                          style={{ padding: '8px 16px', fontSize: '0.9rem' }}
+                        >
+                          Open Execution <ArrowRight size={16} />
+                        </button>
                       </div>
                     </div>
-                  ))}
-                </div>
-              )}
+
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'minmax(200px, 230px) 1fr',
+                        gap: 28,
+                        alignItems: 'stretch'
+                      }}
+                    >
+                      {/* Donut Chart */}
+                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 10 }}>
+                        <div style={{ position: 'relative', width: 188, height: 188 }}>
+                          <svg width="188" height="188" viewBox="0 0 188 188" style={{ transform: 'rotate(-90deg)' }}>
+                            <circle
+                              cx="94"
+                              cy="94"
+                              r={radius}
+                              fill="transparent"
+                              stroke="var(--chip-bg)"
+                              strokeWidth="22"
+                            />
+                            {trackedTotal > 0 &&
+                              statusMetrics.map(m => {
+                                if (m.count === 0) return null;
+                                const segLen = (m.count / trackedTotal) * circumference;
+                                const dashArray = `${segLen} ${circumference - segLen}`;
+                                const dashOffset = -cumulativeOffset;
+                                cumulativeOffset += segLen;
+                                return (
+                                  <circle
+                                    key={m.key}
+                                    cx="94"
+                                    cy="94"
+                                    r={radius}
+                                    fill="transparent"
+                                    stroke={m.color}
+                                    strokeWidth="22"
+                                    strokeDasharray={dashArray}
+                                    strokeDashoffset={dashOffset}
+                                    style={{ transition: 'stroke-dasharray 0.5s ease' }}
+                                  >
+                                    <title>{`${m.label}: ${m.count} (${Math.round((m.count / trackedTotal) * 100)}%)`}</title>
+                                  </circle>
+                                );
+                              })}
+                          </svg>
+                          <div
+                            style={{
+                              position: 'absolute',
+                              inset: 0,
+                              display: 'flex',
+                              flexDirection: 'column',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              textAlign: 'center',
+                              pointerEvents: 'none'
+                            }}
+                          >
+                            <span style={{ fontSize: '2.35rem', fontWeight: 800, color: 'var(--secondary)', lineHeight: 1.05 }}>
+                              {trackedTotal}
+                            </span>
+                            <span style={{ fontSize: '0.88rem', color: 'var(--muted)', fontWeight: 600, marginTop: 4 }}>
+                              {grandTotal > trackedTotal ? `of ${grandTotal} Cases` : 'Executed Cases'}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* 5-Status Summary Cards stretched to full donut height */}
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(auto-fit, minmax(155px, 1fr))',
+                          gap: 14,
+                          height: '100%'
+                        }}
+                      >
+                        {statusMetrics.map(m => {
+                          const pct = grandTotal > 0 ? Math.round((m.count / grandTotal) * 100) : 0;
+                          return (
+                            <div
+                              key={m.key}
+                              style={{
+                                padding: '20px 18px',
+                                minHeight: 188,
+                                borderRadius: 12,
+                                border: '1px solid var(--border-subtle)',
+                                borderTop: `4px solid ${m.color}`,
+                                background: 'var(--surface-subtle)',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                justifyContent: 'space-between',
+                                gap: 14
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                                <span style={{ fontSize: '1.02rem', fontWeight: 700, color: 'var(--secondary)' }}>
+                                  {m.label}
+                                </span>
+                                <span
+                                  style={{
+                                    width: 36,
+                                    height: 36,
+                                    borderRadius: 10,
+                                    background: m.bg,
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    flexShrink: 0
+                                  }}
+                                >
+                                  {m.icon}
+                                </span>
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
+                                <span style={{ fontSize: '2.3rem', fontWeight: 800, color: 'var(--secondary)', lineHeight: 1.05 }}>
+                                  {m.count}
+                                </span>
+                                <span style={{ fontSize: '1.05rem', fontWeight: 700, color: m.color }}>
+                                  {pct}%
+                                </span>
+                              </div>
+                              <div style={{ width: '100%', height: 8, borderRadius: 4, background: 'var(--chip-bg)', overflow: 'hidden' }}>
+                                <div
+                                  style={{
+                                    width: `${pct}%`,
+                                    height: '100%',
+                                    background: m.color,
+                                    transition: 'width 0.4s ease'
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </>
+                );
+              })()}
+            </div>
+
+            {/* Monthly Graphs (Moved Below & Enhanced) */}
+            <div className="dashboard-grid">
+              {/* Test Plan Chart */}
+              {(() => {
+                const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+                const data = months.map((m, i) => ({
+                  month: m,
+                  value: history.filter(h => h.type === 'plan' && new Date(h.timestamp).getMonth() === i && new Date(h.timestamp).getFullYear() === 2026).length
+                }));
+                const total = data.reduce((acc, d) => acc + d.value, 0);
+                const rawMax = Math.max(...data.map(d => d.value), 0);
+                const max = rawMax <= 4 ? 4 : Math.ceil(rawMax / 2) * 2;
+                const ticks = [max, Math.round(max * 0.66), Math.round(max * 0.33), 0];
+
+                return (
+                  <div className="chart-card">
+                    <div className="chart-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                      <div>
+                        <h3 style={{ fontSize: '1.15rem', margin: 0 }}>Test Plans Created (2026)</h3>
+                        <span style={{ fontSize: '0.8rem', color: 'var(--muted)' }}>Monthly generation trend</span>
+                      </div>
+                      <span
+                        style={{
+                          padding: '5px 12px',
+                          borderRadius: 16,
+                          fontSize: '0.82rem',
+                          fontWeight: 700,
+                          background: 'rgba(142, 68, 173, 0.14)',
+                          color: 'var(--accent)'
+                        }}
+                      >
+                        Total: {total}
+                      </span>
+                    </div>
+                    <div className="chart-canvas-v2">
+                      <div className="chart-gridlines">
+                        {ticks.map((t, i) => (
+                          <div key={i} className="chart-gridline-row">
+                            <span className="chart-y-tick">{t}</span>
+                            <span className="chart-gridline" />
+                          </div>
+                        ))}
+                      </div>
+                      <div className="chart-bars-v2">
+                        {data.map(d => {
+                          const pct = d.value > 0 ? Math.max((d.value / max) * 100, 6) : 0;
+                          return (
+                            <div key={d.month} className="chart-col-v2" title={`${d.month} 2026: ${d.value} Test Plan${d.value === 1 ? '' : 's'}`}>
+                              <div className="chart-track-v2">
+                                {d.value > 0 && <span className="chart-val-v2">{d.value}</span>}
+                                <div className="chart-fill-v2 fill-plan" style={{ height: `${pct}%` }} />
+                              </div>
+                              <span className="chart-month-v2">{d.month}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div className="chart-footer">2026</div>
+                  </div>
+                );
+              })()}
+
+              {/* Test Case Chart */}
+              {(() => {
+                const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+                const data = months.map((m, i) => ({
+                  month: m,
+                  value: history
+                    .filter(h => h.type === 'cases' && new Date(h.timestamp).getMonth() === i && new Date(h.timestamp).getFullYear() === 2026)
+                    .reduce((acc, h) => acc + h.count, 0)
+                }));
+                const total = data.reduce((acc, d) => acc + d.value, 0);
+                const rawMax = Math.max(...data.map(d => d.value), 0);
+                const max = rawMax <= 20 ? 20 : Math.ceil(rawMax / 10) * 10;
+                const ticks = [max, Math.round(max * 0.66), Math.round(max * 0.33), 0];
+
+                return (
+                  <div className="chart-card">
+                    <div className="chart-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                      <div>
+                        <h3 style={{ fontSize: '1.15rem', margin: 0 }}>Test Cases Created (2026)</h3>
+                        <span style={{ fontSize: '0.8rem', color: 'var(--muted)' }}>Monthly generation trend</span>
+                      </div>
+                      <span
+                        style={{
+                          padding: '5px 12px',
+                          borderRadius: 16,
+                          fontSize: '0.82rem',
+                          fontWeight: 700,
+                          background: 'rgba(59, 130, 246, 0.14)',
+                          color: 'var(--primary)'
+                        }}
+                      >
+                        Total: {total}
+                      </span>
+                    </div>
+                    <div className="chart-canvas-v2">
+                      <div className="chart-gridlines">
+                        {ticks.map((t, i) => (
+                          <div key={i} className="chart-gridline-row">
+                            <span className="chart-y-tick">{t}</span>
+                            <span className="chart-gridline" />
+                          </div>
+                        ))}
+                      </div>
+                      <div className="chart-bars-v2">
+                        {data.map(d => {
+                          const pct = d.value > 0 ? Math.max((d.value / max) * 100, 6) : 0;
+                          return (
+                            <div key={d.month} className="chart-col-v2" title={`${d.month} 2026: ${d.value} Test Case${d.value === 1 ? '' : 's'}`}>
+                              <div className="chart-track-v2">
+                                {d.value > 0 && <span className="chart-val-v2">{d.value}</span>}
+                                <div className="chart-fill-v2 fill-case" style={{ height: `${pct}%` }} />
+                              </div>
+                              <span className="chart-month-v2">{d.month}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div className="chart-footer">2026</div>
+                  </div>
+                );
+              })()}
             </div>
           </div>
         ) : activeMenu === 'execute' ? (
           <ExecutionPanel 
+            key={`exec-${refreshKey}`}
             testCases={testCases} 
             results={executionResults}
+            executionDetails={executionDetails}
+            onSaveExecutionDetail={handleSaveExecutionDetail}
+            onClearExecutionDetails={handleClearExecutionDetails}
             onStatusChange={(id, status) => setExecutionResults(prev => ({ ...prev, [id]: status }))}
             onUpdateTestCase={handleUpdateTestCase}
             onResetAll={() => {
               const reset: Record<string, any> = {};
               testCases.forEach(tc => { reset[tc.id] = 'Not Started'; });
               setExecutionResults(reset);
+              handleClearExecutionDetails();
               setTestCases(prev => prev.map(tc => ({ ...tc, actualResult: '' })));
               localStorage.setItem('execution_results', JSON.stringify(reset));
             }}
@@ -1669,6 +2313,7 @@ export default function App() {
           />
         ) : activeMenu === 'bugs' ? (
           <BugPanel 
+            key={`bugs-${refreshKey}`}
             failedCases={testCases.filter(tc => executionResults[tc.id] === 'Fail')}
             jiraUrl={jiraUrl}
             projectKey={jiraProjectKey}
@@ -1676,15 +2321,28 @@ export default function App() {
             onProjectKeyChange={setJiraProjectKey}
             jiraUsername={jiraUsername}
             jiraToken={jiraToken}
+            jiraTokenConfigured={vaultStatus.jiraTokenConfigured}
+            adoOrgUrl={adoOrgUrl}
+            adoProject={adoProject}
+            adoPat={adoPat}
+            adoPatConfigured={vaultStatus.adoPatConfigured}
+          />
+        ) : activeMenu === 'knowledge' ? (
+          <KnowledgeBasePanel 
+            key={`kb-${refreshKey}`}
             adoOrgUrl={adoOrgUrl}
             adoProject={adoProject}
             adoPat={adoPat}
           />
-        ) : activeMenu === 'knowledge' ? (
-          <KnowledgeBasePanel 
-            adoOrgUrl={adoOrgUrl}
-            adoProject={adoProject}
-            adoPat={adoPat}
+        ) : activeMenu === 'activity' ? (
+          <ActivityLogsPanel
+            key={`activity-${refreshKey}`}
+            logs={history}
+            onClearLogs={() => {
+              setHistory([]);
+              localStorage.removeItem('generation_history');
+              setMessage({ text: 'Activity logs cleared.', type: 'info' });
+            }}
           />
         ) : (
           <>
@@ -1699,84 +2357,24 @@ export default function App() {
                     <ChevronDown className="chevron" />
                   </div>
                   <div className="panel-body" style={{ maxHeight: isJiraAdoOpen ? '1600px' : '0' }}>
-                    {activeMenu === 'cases' ? (
-                      <BoardUrlImporter
-                        adoOrgUrl={adoOrgUrl}
-                        adoProject={adoProject}
-                        adoPat={adoPat}
-                        jiraUrl={jiraUrl}
-                        jiraUsername={jiraUsername}
-                        jiraToken={jiraToken}
-                        provider={provider}
-                        model={getActiveLlmConfig().model}
-                        apiKey={getActiveLlmConfig().apiKey}
-                        endpoint={getActiveLlmConfig().endpoint}
-                        onBatchComplete={handleBoardBatchComplete}
-                        onStatusMessage={(msg) => setMessage(msg)}
-                      />
-                    ) : (
-                      <>
-                        <div className="form-group">
-                          <label className="form-label" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                            Jira Story ID / Azure DevOps Work Item URL
-                            {jiraFetchStatus === 'fetching' && (
-                              <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--primary)', fontWeight: 500 }}>
-                                <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> Fetching details...
-                              </span>
-                            )}
-                            {jiraFetchStatus === 'success' && (
-                              <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: '#27ae60', fontWeight: 500 }}>
-                                <CheckCircle2 size={13} /> {jiraStoryPreview?.source === 'ado' ? 'ADO Work Item loaded' : 'Jira Story loaded'}
-                              </span>
-                            )}
-                            {jiraFetchStatus === 'error' && (
-                              <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: '#e74c3c', fontWeight: 500 }}>
-                                <XCircle size={13} /> {jiraFetchError}
-                              </span>
-                            )}
-                          </label>
-                          <input
-                            type="text"
-                            className="jira-input"
-                            placeholder="e.g. PROJ-123, #12345, or paste Jira/ADO URL"
-                            value={storyId}
-                            onChange={(e) => handleStoryIdChange(e.target.value)}
-                            onBlur={handleStoryIdBlur}
-                            onKeyDown={(e) => { if (e.key === 'Enter') { (e.target as HTMLInputElement).blur(); } }}
-                          />
-                          {jiraStoryPreview && (
-                            <div style={{
-                              marginTop: 10,
-                              padding: '10px 14px',
-                              background: jiraStoryPreview.source === 'ado' ? 'rgba(0, 120, 212, 0.08)' : 'rgba(75, 108, 183, 0.06)',
-                              border: `1px solid ${jiraStoryPreview.source === 'ado' ? 'rgba(0, 120, 212, 0.3)' : 'rgba(75, 108, 183, 0.2)'}`,
-                              borderRadius: 8,
-                              fontSize: 13,
-                              color: 'var(--secondary)',
-                              lineHeight: 1.6,
-                              whiteSpace: 'pre-wrap',
-                              maxHeight: 140,
-                              overflowY: 'auto'
-                            }}>
-                              <strong style={{ color: jiraStoryPreview.source === 'ado' ? '#0078d4' : 'var(--primary)' }}>
-                                {jiraStoryPreview.key}
-                              </strong>
-                              <br />
-                              {jiraStoryPreview.details}
-                            </div>
-                          )}
-                        </div>
-                        <div style={{ marginTop: 16, textAlign: 'right' }}>
-                          <button
-                            className="btn btn-primary"
-                            onClick={() => handleGenerate('story')}
-                            disabled={loading || !storyId.trim()}
-                          >
-                            {loading ? <div className="spinner" /> : <><Play size={18} /> Generate</>}
-                          </button>
-                        </div>
-                      </>
-                    )}
+                    <BoardUrlImporter
+                      key={`board-${activeMenu}-${refreshKey}`}
+                      mode={activeMenu === 'plan' ? 'plan' : 'cases'}
+                      adoOrgUrl={adoOrgUrl}
+                      adoProject={adoProject}
+                      adoPat={adoPat}
+                      jiraUrl={jiraUrl}
+                      jiraUsername={jiraUsername}
+                      jiraToken={jiraToken}
+                      provider={provider}
+                      model={getActiveLlmConfig().model}
+                      apiKey={getActiveLlmConfig().apiKey}
+                      apiKeyConfigured={getActiveLlmConfig().configured}
+                      endpoint={getActiveLlmConfig().endpoint}
+                      onBatchComplete={handleBoardBatchComplete}
+                      onPlanGenerated={handleFilePlanGenerated}
+                      onStatusMessage={(msg) => setMessage(msg)}
+                    />
                   </div>
                 </div>
 
@@ -1791,10 +2389,12 @@ export default function App() {
                   </div>
                   <div className="panel-body" style={{ maxHeight: isUploadOpen ? '1600px' : '0' }}>
                     <MultiFileImporter
+                      key={`files-${activeMenu}-${refreshKey}`}
                       mode={activeMenu === 'plan' ? 'plan' : 'cases'}
                       provider={provider}
                       model={getActiveLlmConfig().model}
                       apiKey={getActiveLlmConfig().apiKey}
+                      apiKeyConfigured={getActiveLlmConfig().configured}
                       endpoint={getActiveLlmConfig().endpoint}
                       onCasesGenerated={handleBoardBatchComplete}
                       onPlanGenerated={handleFilePlanGenerated}
@@ -1814,9 +2414,15 @@ export default function App() {
                 </div>
                 <div className="panel-body">
                   <div className="form-group">
-                    <label className="form-label">Test Case Requirements</label>
+                    <label className="form-label">
+                      {activeMenu === 'plan' ? 'Test Plan Requirements' : 'Test Case Requirements'}
+                    </label>
                     <textarea
-                      placeholder="Describe the feature or specific scenarios you want to generate test cases for..."
+                      placeholder={
+                        activeMenu === 'plan'
+                          ? 'Describe the feature, release, or scope you want to generate a test plan for...'
+                          : 'Describe the feature or specific scenarios you want to generate test cases for...'
+                      }
                       value={instructions}
                       onChange={(e) => setInstructions(e.target.value)}
                     />
@@ -1835,7 +2441,7 @@ export default function App() {
             </div>
 
         {/* Results */}
-        {(testCases.length > 0 || testPlanContent) && (
+        {((activeMenu === 'plan' && Boolean(testPlanContent)) || (activeMenu === 'cases' && testCases.length > 0)) && (
           <div className="results-card">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
               <h2 style={{ fontSize: '1.25rem', color: 'var(--secondary)' }}>Generated {activeMenu === 'plan' ? 'Test Plan' : `Test Cases (${testCases.length})`}</h2>
@@ -1849,6 +2455,14 @@ export default function App() {
                     Proceed to Execute <ArrowRight size={16} />
                   </button>
                 )}
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setShowUploadModal(true)}
+                  style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+                >
+                  <CloudUpload size={18} /> Upload to ADO/JIRA
+                </button>
                 <button 
                   className="btn btn-primary" 
                   onClick={handleDownload}
@@ -1958,6 +2572,47 @@ export default function App() {
           </>
         )}
       </main>
+
+      {/* Review, Edit & Upload to ADO / JIRA Modal */}
+      <UploadToTrackerModal
+        isOpen={showUploadModal}
+        onClose={() => setShowUploadModal(false)}
+        testPlanTitle={testPlanTitle}
+        testPlanContent={testPlanContent}
+        testCases={testCases}
+        onSaveTestPlan={(title, content) => {
+          setTestPlanTitle(title);
+          setTestPlanContent(content);
+        }}
+        onDeleteTestPlan={() => {
+          setTestPlanTitle('');
+          setTestPlanContent('');
+        }}
+        onUpdateTestCase={handleUpdateTestCase}
+        onDeleteTestCase={handleDeleteTestCase}
+        adoOrgUrl={adoOrgUrl}
+        adoProject={adoProject}
+        adoPatConfigured={vaultStatus.adoPatConfigured}
+        adoPat={adoPat}
+        jiraUrl={jiraUrl}
+        jiraProjectKey={jiraProjectKey}
+        jiraUsername={jiraUsername}
+        jiraTokenConfigured={vaultStatus.jiraTokenConfigured}
+        jiraToken={jiraToken}
+        onGoToSettings={() => setActiveMenu('settings')}
+        onUploadSuccess={(summary, uploadedCount) => {
+          setMessage({ text: summary, type: 'success' });
+          setHistory(prev => [
+            {
+              type: 'upload',
+              title: summary,
+              count: uploadedCount || 1,
+              timestamp: new Date().toISOString()
+            },
+            ...prev
+          ]);
+        }}
+      />
 
       {/* Jira Upload Modal */}
       {showJiraModal && (

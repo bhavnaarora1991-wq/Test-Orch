@@ -7,6 +7,15 @@ import {
   isNegativeTestCase,
   TestDataField
 } from './testDataExtractor';
+import {
+  SCREENSHOTS_DIR,
+  SESSION_FILE,
+  validatePlaywrightTargetUrl,
+  resolveSafeAttachmentPath,
+  sanitizeFileId,
+  sanitizeUrlForLog,
+  cleanupRuntimeArtifacts
+} from './securityConfig';
 
 export interface AutomationResult {
   testId: string;
@@ -34,12 +43,9 @@ export interface AutomationOptions {
   endpoint?: string;
 }
 
-const SCREENSHOTS_DIR = path.join(__dirname, '..', '..', 'public', 'screenshots');
-const SESSION_FILE = path.join(__dirname, '..', '..', 'data', 'playwright_session.json');
-
 function ensureDir(dirPath: string) {
   if (!fs.existsSync(dirPath)) {
-    fs.mkdirSync(dirPath, { recursive: true });
+    fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
   }
 }
 
@@ -53,23 +59,12 @@ export function clearPlaywrightSession() {
   }
 }
 
-/** Extract target URL from test case steps or summary if not explicitly provided */
-export function extractTargetUrl(testCase: any, explicitUrl?: string): string {
-  if (explicitUrl && explicitUrl.trim()) {
-    let clean = explicitUrl.trim();
-    if (!clean.startsWith('http://') && !clean.startsWith('https://') && !clean.startsWith('file://')) {
-      clean = 'https://' + clean;
-    }
-    return clean;
+/** Validate explicit user-supplied target URL (never executes file:// or AI-scraped URLs) */
+export function extractTargetUrl(_testCase: any, explicitUrl?: string): string {
+  if (!explicitUrl || !explicitUrl.trim()) {
+    throw new Error('Target App URL is required. Please enter the target web application URL before running tests.');
   }
-
-  const combinedText = `${testCase.testSteps || ''} ${testCase.preconditions || ''} ${testCase.summary || ''}`;
-  const urlMatch = combinedText.match(/https?:\/\/[^\s"',;)\]]+/i);
-  if (urlMatch) {
-    return urlMatch[0];
-  }
-
-  return 'https://www.google.com';
+  return validatePlaywrightTargetUrl(explicitUrl);
 }
 
 /** Check if the current page URL/content indicates a login / authentication / challenge wall */
@@ -449,13 +444,17 @@ export async function runPlaywrightTest(
       await log(`Test Data Loaded: ${providedSummary}`);
     }
 
+    const isHeadless = options.headless !== false;
     browser = await chromium.launch({
-      headless: options.headless !== false,
-      args: ['--no-sandbox', '--disable-setuid-sandbox']
+      headless: isHeadless,
+      slowMo: isHeadless ? 0 : 400,
+      args: isHeadless
+        ? []
+        : ['--window-position=60,50', '--window-size=1280,820', '--new-window']
     });
 
     const contextOptions: any = {
-      viewport: { width: 1280, height: 800 },
+      viewport: isHeadless ? { width: 1280, height: 800 } : null,
       userAgent:
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
     };
@@ -467,6 +466,24 @@ export async function runPlaywrightTest(
 
     context = await browser.newContext(contextOptions);
     page = await context.newPage();
+
+    // Ensure visible Chromium window is restored and brought to front when Headless Mode is unchecked
+    if (!isHeadless) {
+      try {
+        const cdp = await context.newCDPSession(page);
+        const { windowId } = await cdp.send('Browser.getWindowForTarget');
+        await cdp.send('Browser.setWindowBounds', {
+          windowId,
+          bounds: { windowState: 'normal', left: 60, top: 50, width: 1280, height: 820 }
+        });
+        await page.bringToFront();
+        await page.evaluate(() => {
+          try { (globalThis as any).window.focus(); } catch {}
+        }).catch(() => {});
+      } catch {
+        await page.bringToFront().catch(() => {});
+      }
+    }
 
     const browserErrors: string[] = [];
     page.on('console', msg => {
@@ -504,7 +521,14 @@ export async function runPlaywrightTest(
     // Auto-authenticate for post-login test cases (e.g., SauceDemo inventory/cart/checkout)
     // when targetUrl redirected to a login form and remembered validCredentials are available
     const validCreds = options.validCredentials;
-    if (!isLoginScenario && validCreds?.username && validCreds?.password) {
+    let sameOriginForAutoLogin = false;
+    try {
+      sameOriginForAutoLogin = new URL(page.url()).origin === new URL(targetUrl).origin;
+    } catch {
+      sameOriginForAutoLogin = false;
+    }
+
+    if (!isLoginScenario && validCreds?.username && validCreds?.password && sameOriginForAutoLogin) {
       const loginUserField = await findFirstVisible(page, [
         'input[data-test="username"]',
         'input[id="user-name"]',
@@ -521,7 +545,7 @@ export async function runPlaywrightTest(
       ], 1500);
 
       if (loginUserField && loginPwdField) {
-        await log(`Detected login screen on ${page.url()} — auto-authenticating with remembered valid credentials (${validCreds.username})...`);
+        await log(`Detected login screen on ${sanitizeUrlForLog(page.url())} — auto-authenticating with remembered valid credentials...`);
         await loginUserField.fill(validCreds.username);
         await loginPwdField.fill(validCreds.password);
         const submitBtn = await findClickableByText(page, 'Login', 3000);
@@ -718,15 +742,12 @@ export async function runPlaywrightTest(
         continue;
       }
 
-      // E. File attachment / Upload
+      // E. File attachment / Upload (strictly confined to uploaded automation attachments directory)
       if (
         (lower.includes('attach') || lower.includes('paperclip') || lower.includes('upload') || lower.includes('select the file') || lower.includes('select a file')) &&
         !attachmentHandled
       ) {
-        const filePath = testData.attachment;
-        if (!filePath || !fs.existsSync(filePath)) {
-          throw new Error(`Attachment file not found on disk: "${filePath || '(none provided)'}". Please upload or select a valid file in Test Data.`);
-        }
+        const filePath = resolveSafeAttachmentPath(testData.attachment);
 
         // Strategy 1: direct hidden/visible input[type="file"]
         const fileInput = page.locator('input[type="file"]').first();
@@ -958,12 +979,19 @@ export async function runPlaywrightTest(
       await log('Saved browser session cookies for subsequent tests.');
     }
 
-    // Capture final screenshot
-    const filename = `${testCase.id}_${Date.now()}.png`;
+    // Capture final screenshot (sanitized testCase.id to prevent path traversal)
+    const safeTestId = sanitizeFileId(testCase.id);
+    const filename = `${safeTestId}_${Date.now()}.png`;
     const screenshotPath = path.join(SCREENSHOTS_DIR, filename);
     await page.screenshot({ path: screenshotPath, fullPage: false });
     screenshotFileName = filename;
     await log(`Captured execution screenshot: ${filename}`);
+    cleanupRuntimeArtifacts();
+
+    // When visible browser mode is enabled, pause briefly so user can observe the final state
+    if (!isHeadless) {
+      await page.waitForTimeout(2500);
+    }
   } catch (err: any) {
     status = 'Fail';
     errorMessage = err?.message || String(err);
@@ -971,11 +999,13 @@ export async function runPlaywrightTest(
 
     if (page && !page.isClosed()) {
       try {
-        const filename = `${testCase.id}_failed_${Date.now()}.png`;
+        const safeTestId = sanitizeFileId(testCase.id);
+        const filename = `${safeTestId}_failed_${Date.now()}.png`;
         const screenshotPath = path.join(SCREENSHOTS_DIR, filename);
         await page.screenshot({ path: screenshotPath, fullPage: false });
         screenshotFileName = filename;
         await log(`Captured failure screenshot: ${filename}`);
+        cleanupRuntimeArtifacts();
       } catch (e: any) {
         await log(`Could not capture screenshot on failure: ${e?.message}`);
       }

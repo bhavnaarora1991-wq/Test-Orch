@@ -72,6 +72,7 @@ export function buildEnhancedPlanPrompt(requirement: string): string {
   return `You are a senior QA engineer.
 
 Given the requirement below, generate a comprehensive Test Plan document in Markdown format.
+If multiple stories, tickets, or requirement documents are provided, synthesize all of them into a single unified Test Plan and explicitly reference their IDs/titles in the Scope section.
 
 REQUIREMENT:
 ${requirement}

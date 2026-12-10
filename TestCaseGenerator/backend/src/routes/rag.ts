@@ -14,7 +14,10 @@ import { extractPdfText } from '../utils/pdfExtractor';
 import { syncAdoBugsToRag } from '../services/adoBugSyncService';
 
 const router = Router();
-const upload = multer({ storage: multer.memoryStorage() });
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 } // 10 MB max
+});
 
 // ─── Document Endpoints ──────────────────────────────────────────────────────
 
@@ -110,14 +113,11 @@ router.delete('/bugs', (_req: Request, res: Response) => {
 router.post('/sync-ado-bugs', async (req: Request, res: Response): Promise<void> => {
   try {
     const { orgUrl, project, pat, maxCount } = req.body;
-    if (!orgUrl || !pat || !project) {
-      res.status(400).json({ error: 'orgUrl, project, and pat are required.' });
-      return;
-    }
-    const result = await syncAdoBugsToRag({ orgUrl, project, pat }, maxCount || 50);
+    const safeMax = Math.min(Math.max(Number(maxCount) || 50, 1), 100);
+    const result = await syncAdoBugsToRag({ orgUrl, project, pat }, safeMax);
     res.json({ success: true, count: result.count, totalBugs: getHistoricalBugs().length });
   } catch (error: any) {
-    console.error('[RAG] ADO Bug sync error:', error);
+    console.error('[RAG] ADO Bug sync error:', error?.message);
     res.status(500).json({ error: error.message });
   }
 });

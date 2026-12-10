@@ -1,26 +1,28 @@
 import { Router, Request, Response } from 'express';
-import { generateTestCases, testOllamaConnection } from '../services/ollamaService';
 import { generateWithGroq, testGroqConnection } from '../services/groqService';
 import { generateWithOpenAI, testOpenAIConnection } from '../services/openaiService';
 import { generateWithAnthropic, testAnthropicConnection } from '../services/anthropicService';
-import { generateWithGemini, testGeminiConnection } from '../services/geminiService';
-import { generateWithCopilot, testCopilotConnection } from '../services/copilotService';
+import { generateWithCopilot } from '../services/copilotService';
 import multer from 'multer';
-import * as mammoth from 'mammoth';
 import { fetchJiraStory, uploadTestCaseToJira, createJiraBug } from '../services/mcpClient';
 import { retrieveRagContext, buildRagPromptBlock } from '../services/ragService';
 import { extractTextFromBuffer } from '../services/fileIntakeService';
+import { getStoredSecrets, resolveProviderKey } from '../services/securityConfig';
 
 const router = Router();
-const upload = multer({ storage: multer.memoryStorage() });
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 } // 10 MB max per upload
+});
 
 router.post('/', upload.single('file'), async (req: Request, res: Response): Promise<void> => {
   try {
     let reqRequirement = req.body.requirement;
     const model = req.body.model;
-    const provider = req.body.provider;
-    const apiKey = req.body.apiKey;
-    const endpoint = req.body.endpoint;
+    const provider = String(req.body.provider || 'groq').toLowerCase();
+    const apiKey = resolveProviderKey(provider, req.body.apiKey);
+    const storedSecrets = getStoredSecrets();
+    const endpoint = req.body.endpoint || storedSecrets.copilotEndpoint || '';
     const type = req.body.type;
 
     if (req.file) {
@@ -30,8 +32,9 @@ router.post('/', upload.single('file'), async (req: Request, res: Response): Pro
         console.warn(`[generate] File "${extracted.name}" too large (${extracted.charCount} chars), truncated to stay within LLM limits.`);
       }
 
-      // Combine existing requirement with file context
-      reqRequirement = reqRequirement ? `${reqRequirement}\n\nFile Content (${extracted.name}):\n${fileText}` : `File: ${extracted.name}\n\n${fileText}`;
+      reqRequirement = reqRequirement
+        ? `${reqRequirement}\n\nFile Content (${extracted.name}):\n${fileText}`
+        : `File: ${extracted.name}\n\n${fileText}`;
     }
 
     if (!reqRequirement?.trim()) {
@@ -39,25 +42,21 @@ router.post('/', upload.single('file'), async (req: Request, res: Response): Pro
       return;
     }
 
-    // Use pre-fetched Jira details if the frontend already retrieved them
     const prefetchedJiraDetails = req.body.jiraDetails;
 
     if (typeof reqRequirement === 'string' && reqRequirement.startsWith('JIRA:')) {
       const issueKey = reqRequirement.replace('JIRA:', '').trim();
 
       if (prefetchedJiraDetails) {
-        // Fast path: frontend already fetched the story – use it directly
         console.log(`[Jira] Using pre-fetched details for issue: ${issueKey}`);
         reqRequirement = prefetchedJiraDetails;
       } else {
-        // Fallback: fetch from MCP with a timeout guard
         try {
           console.log(`[Jira] Fetching details for issue: ${issueKey}`);
           const timeoutPromise = new Promise<never>((_, reject) =>
             setTimeout(() => reject(new Error('Jira fetch timeout (10s)')), 10000)
           );
           const jiraDetails = await Promise.race([fetchJiraStory(issueKey), timeoutPromise]);
-          console.log(`[Jira] Successfully fetched details. Length: ${jiraDetails.length}`);
           reqRequirement = jiraDetails;
         } catch (e) {
           console.error('[Jira] Error or timeout fetching story details:', e);
@@ -66,7 +65,6 @@ router.post('/', upload.single('file'), async (req: Request, res: Response): Pro
       }
     }
 
-    // Optional strict anti-hallucination grounding & RAG control
     const strictMode = req.body.strictMode === true || req.body.strictMode === 'true';
     const useRag = req.body.useRag === undefined
       ? !strictMode
@@ -75,7 +73,6 @@ router.post('/', upload.single('file'), async (req: Request, res: Response): Pro
       ? String(req.body.storyCategory).trim()
       : undefined;
 
-    // RAG Augmentation: retrieve relevant guideline chunks & past defects only when enabled
     let augmentedRequirement = reqRequirement;
     if (useRag) {
       try {
@@ -88,59 +85,44 @@ router.post('/', upload.single('file'), async (req: Request, res: Response): Pro
       } catch (e) {
         console.warn('[RAG] Retrieval failed, proceeding with original requirement:', e);
       }
-    } else {
-      console.log('[RAG] Skipped (strict story-only grounding mode).');
     }
 
-    // Final safety: cap total requirement length before sending to any LLM
     const MAX_REQ_CHARS = 14000;
     if (augmentedRequirement.length > MAX_REQ_CHARS) {
-      console.warn(`[generate] Requirement too long (${augmentedRequirement.length} chars), capping at ${MAX_REQ_CHARS}.`);
       augmentedRequirement = augmentedRequirement.slice(0, MAX_REQ_CHARS) + '\n\n[...truncated]';
     }
-    console.log(`[generate] Final requirement length (strictMode=${strictMode}, useRag=${useRag}): ${augmentedRequirement.length} chars`);
+    console.log(`[generate] Provider=${provider}, strictMode=${strictMode}, useRag=${useRag}, chars=${augmentedRequirement.length}`);
 
     let result;
     if (provider === 'copilot') {
-      console.log('[generate] Calling Copilot Service...');
       if (!apiKey) {
-        res.status(400).json({ error: 'Copilot API Key / Token is required.' });
+        res.status(400).json({ error: 'Copilot API Key / Token is required. Save it in Settings.' });
         return;
       }
-      result = await generateWithCopilot(augmentedRequirement, model, apiKey, endpoint || '', type || 'cases', strictMode, storyCategory);
+      result = await generateWithCopilot(augmentedRequirement, model, apiKey, endpoint, type || 'cases', strictMode, storyCategory);
     } else if (provider === 'groq') {
-      console.log('[generate] Calling Groq Service...');
       if (!apiKey) {
-        res.status(400).json({ error: 'Groq API Key is required.' });
+        res.status(400).json({ error: 'Groq API Key is required. Save it in Settings.' });
         return;
       }
       result = await generateWithGroq(augmentedRequirement, model, apiKey, type || 'cases', strictMode, storyCategory);
     } else if (provider === 'openai') {
-      console.log('[generate] Calling OpenAI Service...');
       if (!apiKey) {
-        res.status(400).json({ error: 'OpenAI API Key is required.' });
+        res.status(400).json({ error: 'OpenAI API Key is required. Save it in Settings.' });
         return;
       }
       result = await generateWithOpenAI(augmentedRequirement, model, apiKey, type || 'cases', strictMode, storyCategory);
     } else if (provider === 'anthropic') {
-      console.log('[generate] Calling Anthropic Service...');
       if (!apiKey) {
-        res.status(400).json({ error: 'Anthropic API Key is required.' });
+        res.status(400).json({ error: 'Anthropic API Key is required. Save it in Settings.' });
         return;
       }
       result = await generateWithAnthropic(augmentedRequirement, model, apiKey, type || 'cases', strictMode, storyCategory);
-    } else if (provider === 'gemini') {
-      console.log('[generate] Calling Gemini Service...');
-      if (!apiKey) {
-        res.status(400).json({ error: 'Gemini API Key is required.' });
-        return;
-      }
-      result = await generateWithGemini(augmentedRequirement, model, apiKey, type || 'cases');
     } else {
-      console.log('[generate] Calling Ollama Service...');
-      result = await generateTestCases(augmentedRequirement, model, type || 'cases');
+      res.status(400).json({ error: `Unsupported AI provider "${provider}". Allowed: groq, copilot, openai, anthropic.` });
+      return;
     }
-    console.log('[generate] Generation successful, sending response.');
+
     if (type === 'plan') {
       res.json({ testPlan: result });
     } else {
@@ -150,39 +132,30 @@ router.post('/', upload.single('file'), async (req: Request, res: Response): Pro
       res.json({ testCases: normalizedCases, count: normalizedCases.length });
     }
   } catch (error: unknown) {
-    console.error('Generation error:', error);
-    const message =
-      error instanceof Error ? error.message : 'Unknown error during generation.';
+    console.error('[generate] Error:', error instanceof Error ? error.message : 'Unknown error');
+    const message = error instanceof Error ? error.message : 'Unknown error during generation.';
     res.status(500).json({ error: message });
   }
 });
 
-router.post('/test-ollama', async (req: Request, res: Response) => {
-  const success = await testOllamaConnection();
-  res.json({ success });
-});
-
 router.post('/test-groq', async (req: Request, res: Response) => {
-  const { apiKey } = req.body;
+  const apiKey = resolveProviderKey('groq', req.body?.apiKey);
+  if (!apiKey) return res.status(400).json({ success: false, error: 'Groq API key is required.' });
   const success = await testGroqConnection(apiKey);
   res.json({ success });
 });
 
 router.post('/test-openai', async (req: Request, res: Response) => {
-  const { apiKey } = req.body;
+  const apiKey = resolveProviderKey('openai', req.body?.apiKey);
+  if (!apiKey) return res.status(400).json({ success: false, error: 'OpenAI API key is required.' });
   const success = await testOpenAIConnection(apiKey);
   res.json({ success });
 });
 
 router.post('/test-anthropic', async (req: Request, res: Response) => {
-  const { apiKey } = req.body;
+  const apiKey = resolveProviderKey('anthropic', req.body?.apiKey);
+  if (!apiKey) return res.status(400).json({ success: false, error: 'Anthropic API key is required.' });
   const success = await testAnthropicConnection(apiKey);
-  res.json({ success });
-});
-
-router.post('/test-gemini', async (req: Request, res: Response) => {
-  const { apiKey } = req.body;
-  const success = await testGeminiConnection(apiKey);
   res.json({ success });
 });
 
@@ -198,17 +171,18 @@ router.post('/log-bug', async (req: Request, res: Response) => {
 router.post('/upload-cases', async (req: Request, res: Response) => {
   try {
     const { testCases, storyId } = req.body;
-    console.log(`[Jira] Received request to upload ${testCases.length} cases to story: ${storyId}`);
-    
+    if (!Array.isArray(testCases) || testCases.length === 0) {
+      res.status(400).json({ error: 'testCases array is required.' });
+      return;
+    }
     const results = [];
     for (const tc of testCases) {
-      const res = await uploadTestCaseToJira(tc, storyId);
-      results.push(res);
+      const r = await uploadTestCaseToJira(tc, storyId);
+      results.push(r);
     }
-    
     res.json({ success: true, count: results.length });
   } catch (error: any) {
-    console.error('[Jira] Bulk upload failed:', error);
+    console.error('[Jira] Bulk upload failed:', error?.message);
     res.status(500).json({ error: error.message });
   }
 });

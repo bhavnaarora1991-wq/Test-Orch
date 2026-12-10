@@ -14,19 +14,21 @@ function buildMessages(requirement: string, type: 'cases' | 'plan', strictMode =
       : buildEnhancedPrompt(requirement);
   let userPrompt = '';
 
-  if (requirement.includes('Jira Story:')) {
+  if (type === 'plan') {
+    userPrompt = `TASK: Generate a comprehensive Test Plan in Markdown format based on all provided requirements below.
+
+FULL REQUIREMENTS DETAILS:
+${requirement}
+
+Generate the Markdown Test Plan now:`;
+  } else if (requirement.includes('Jira Story:')) {
     const lines = requirement.split('\n');
-    const jiraIdLine = lines.find(l => l.startsWith('Jira Story:'));
     const summaryLine = lines.find(l => l.startsWith('Summary:'));
-    
-    const jiraId = jiraIdLine ? jiraIdLine.replace('Jira Story:', '').trim() : 'Documented Feature';
     const summary = summaryLine ? summaryLine.replace('Summary:', '').trim() : 'specified requirements';
-    const jiraUrl = `https://bhavnaarora1991.atlassian.net/browse/${jiraId}`;
 
     systemContent = systemContent.split('[FEATURE]').join(summary);
     
     userPrompt = `TASK: Generate test cases for ${summary}.
-REQUIREMENTS URL: ${jiraUrl}
 
 FULL REQUIREMENTS DETAILS:
 ${requirement}

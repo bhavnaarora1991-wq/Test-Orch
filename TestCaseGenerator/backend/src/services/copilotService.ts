@@ -1,5 +1,6 @@
 import { parseTestCases } from '../utils/parser';
 import { buildEnhancedPrompt, buildStrictGroundedPrompt, buildEnhancedPlanPrompt } from '../utils/prompt';
+import { validateCopilotEndpoint } from './securityConfig';
 
 function buildMessages(requirement: string, type: 'cases' | 'plan', strictMode = false, storyCategory?: string) {
   let systemContent =
@@ -10,19 +11,21 @@ function buildMessages(requirement: string, type: 'cases' | 'plan', strictMode =
       : buildEnhancedPrompt(requirement);
   let userPrompt = '';
 
-  if (requirement.includes('Jira Story:')) {
+  if (type === 'plan') {
+    userPrompt = `TASK: Generate a comprehensive Test Plan in Markdown format based on all provided requirements below.
+
+FULL REQUIREMENTS DETAILS:
+${requirement}
+
+Generate the Markdown Test Plan now:`;
+  } else if (requirement.includes('Jira Story:')) {
     const lines = requirement.split('\n');
-    const jiraIdLine = lines.find(l => l.startsWith('Jira Story:'));
     const summaryLine = lines.find(l => l.startsWith('Summary:'));
-    
-    const jiraId = jiraIdLine ? jiraIdLine.replace('Jira Story:', '').trim() : 'Documented Feature';
     const summary = summaryLine ? summaryLine.replace('Summary:', '').trim() : 'specified requirements';
-    const jiraUrl = `https://bhavnaarora1991.atlassian.net/browse/${jiraId}`;
 
     systemContent = systemContent.split('[FEATURE]').join(summary);
     
     userPrompt = `TASK: Generate test cases for ${summary}.
-REQUIREMENTS URL: ${jiraUrl}
 
 FULL REQUIREMENTS DETAILS:
 ${requirement}
@@ -40,10 +43,7 @@ Generate the output now:`;
 }
 
 function resolveCopilotUrl(endpoint: string, model: string, apiVersion = '2024-08-01-preview'): { url: string; isAzure: boolean } {
-  let cleanEndpoint = (endpoint || '').trim().replace(/\/+$/, '');
-  if (!cleanEndpoint) {
-    cleanEndpoint = 'https://models.inference.ai.azure.com';
-  }
+  const cleanEndpoint = validateCopilotEndpoint(endpoint);
 
   // If user entered a full chat completions URL, use as-is
   if (cleanEndpoint.includes('/chat/completions')) {
@@ -58,7 +58,7 @@ function resolveCopilotUrl(endpoint: string, model: string, apiVersion = '2024-0
     };
   }
 
-  // Standard OpenAI-compatible endpoint (e.g. GitHub Models / custom gateway)
+  // Standard OpenAI-compatible endpoint (e.g. GitHub Models / Azure AI Inference)
   if (cleanEndpoint.endsWith('/v1')) {
     return { url: `${cleanEndpoint}/chat/completions`, isAzure: false };
   }

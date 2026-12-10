@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { apiFetch } from '../utils/apiClient';
 import { 
   Database, 
   UploadCloud, 
@@ -47,6 +48,13 @@ export default function KnowledgeBasePanel({ adoOrgUrl = '', adoProject = '', ad
   const [syncingAdo, setSyncingAdo] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  // Auto-dismiss non-error status banners after 4 seconds
+  useEffect(() => {
+    if (!statusMsg || statusMsg.type === 'error') return;
+    const timer = setTimeout(() => setStatusMsg(null), 4000);
+    return () => clearTimeout(timer);
+  }, [statusMsg]);
+
   // Manual bug entry modal / inputs
   const [manualBugId, setManualBugId] = useState('');
   const [manualBugTitle, setManualBugTitle] = useState('');
@@ -59,7 +67,7 @@ export default function KnowledgeBasePanel({ adoOrgUrl = '', adoProject = '', ad
 
   const fetchDocs = async () => {
     try {
-      const res = await fetch('http://localhost:3001/api/rag/documents');
+      const res = await apiFetch('/api/rag/documents');
       const data = await res.json();
       if (res.ok && data.success) {
         setDocuments(data.documents || []);
@@ -71,7 +79,7 @@ export default function KnowledgeBasePanel({ adoOrgUrl = '', adoProject = '', ad
 
   const fetchBugs = async () => {
     try {
-      const res = await fetch('http://localhost:3001/api/rag/bugs');
+      const res = await apiFetch('/api/rag/bugs');
       const data = await res.json();
       if (res.ok && data.success) {
         setBugs(data.bugs || []);
@@ -98,7 +106,7 @@ export default function KnowledgeBasePanel({ adoOrgUrl = '', adoProject = '', ad
     formData.append('category', 'guidelines');
 
     try {
-      const res = await fetch('http://localhost:3001/api/rag/documents', {
+      const res = await apiFetch('/api/rag/documents', {
         method: 'POST',
         body: formData
       });
@@ -120,7 +128,7 @@ export default function KnowledgeBasePanel({ adoOrgUrl = '', adoProject = '', ad
   const handleDeleteDoc = async (id: string) => {
     if (!confirm('Are you sure you want to delete this document from the knowledge base?')) return;
     try {
-      const res = await fetch(`http://localhost:3001/api/rag/documents/${id}`, { method: 'DELETE' });
+      const res = await apiFetch(`/api/rag/documents/${encodeURIComponent(id)}`, { method: 'DELETE' });
       if (res.ok) {
         fetchDocs();
       }
@@ -130,20 +138,20 @@ export default function KnowledgeBasePanel({ adoOrgUrl = '', adoProject = '', ad
   };
 
   const handleSyncAdoBugs = async () => {
-    if (!adoOrgUrl || !adoPat || !adoProject) {
+    if (!adoOrgUrl || !adoProject) {
       setStatusMsg({ type: 'error', text: 'Please configure your ADO Organization URL, Project, and PAT in Settings first.' });
       return;
     }
     setSyncingAdo(true);
     setStatusMsg(null);
     try {
-      const res = await fetch('http://localhost:3001/api/rag/sync-ado-bugs', {
+      const res = await apiFetch('/api/rag/sync-ado-bugs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           orgUrl: adoOrgUrl,
           project: adoProject,
-          pat: adoPat,
+          pat: adoPat || undefined,
           maxCount: 50
         })
       });
@@ -165,7 +173,7 @@ export default function KnowledgeBasePanel({ adoOrgUrl = '', adoProject = '', ad
     if (!manualBugTitle.trim() || !manualBugDesc.trim()) return;
     const bugId = manualBugId.trim() || `BUG-${Date.now().toString().slice(-4)}`;
     try {
-      const res = await fetch('http://localhost:3001/api/rag/bugs', {
+      const res = await apiFetch('/api/rag/bugs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -193,7 +201,7 @@ export default function KnowledgeBasePanel({ adoOrgUrl = '', adoProject = '', ad
   const handleClearBugs = async () => {
     if (!confirm('Clear all indexed historical bugs?')) return;
     try {
-      await fetch('http://localhost:3001/api/rag/bugs', { method: 'DELETE' });
+      await apiFetch('/api/rag/bugs', { method: 'DELETE' });
       fetchBugs();
     } catch (e) {
       console.error(e);
@@ -204,7 +212,7 @@ export default function KnowledgeBasePanel({ adoOrgUrl = '', adoProject = '', ad
     if (!testQuery.trim()) return;
     setTestingQuery(true);
     try {
-      const res = await fetch('http://localhost:3001/api/rag/query', {
+      const res = await apiFetch('/api/rag/query', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: testQuery })

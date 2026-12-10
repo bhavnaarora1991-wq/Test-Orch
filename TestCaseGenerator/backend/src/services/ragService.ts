@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { DATA_DIR, RAG_STORE_FILE } from './securityConfig';
 
 export interface KnowledgeDocument {
   id: string;
@@ -33,8 +34,8 @@ interface StorageData {
   bugs: HistoricalBug[];
 }
 
-const STORAGE_DIR = path.join(process.cwd(), 'data');
-const STORAGE_FILE = path.join(STORAGE_DIR, 'rag_store.json');
+const STORAGE_DIR = DATA_DIR;
+const STORAGE_FILE = RAG_STORE_FILE;
 
 function ensureStorage(): StorageData {
   if (!fs.existsSync(STORAGE_DIR)) {

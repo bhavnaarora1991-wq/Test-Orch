@@ -15,6 +15,7 @@ import {
   X
 } from 'lucide-react';
 import { TestCase } from '../types/testCase';
+import { apiFetch } from '../utils/apiClient';
 
 export interface QueuedFileItem {
   id: string;
@@ -38,13 +39,14 @@ interface Props {
   provider: string;
   model: string;
   apiKey: string;
+  apiKeyConfigured?: boolean;
   endpoint?: string;
   onCasesGenerated: (cases: TestCase[], combinedContext: string, title: string, isNewBatch?: boolean) => void;
   onPlanGenerated: (planMarkdown: string, title: string) => void;
   onStatusMessage?: (msg: { text: string; type: 'success' | 'error' | 'info' | '' }) => void;
 }
 
-const ACCEPTED_EXT_STRING = '.pdf,.docx,.txt,.md,.csv,.xlsx,.xls';
+const ACCEPTED_EXT_STRING = '.pdf,.docx,.txt,.md,.csv,.xlsx';
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes < 0) return '0 B';
@@ -58,6 +60,7 @@ export default function MultiFileImporter({
   provider,
   model,
   apiKey,
+  apiKeyConfigured = false,
   endpoint,
   onCasesGenerated,
   onPlanGenerated,
@@ -98,7 +101,7 @@ export default function MultiFileImporter({
         formData.append('files', f);
       }
 
-      const res = await fetch('http://localhost:3001/api/files/extract-upload', {
+      const res = await apiFetch('/api/files/extract-upload', {
         method: 'POST',
         body: formData
       });
@@ -175,18 +178,16 @@ export default function MultiFileImporter({
     if (apiKey) formData.append('apiKey', apiKey);
     if (endpoint) formData.append('endpoint', endpoint);
     formData.append('type', generateType);
-    if (generateType === 'cases') {
-      formData.append('strictMode', 'true');
-      formData.append('useRag', includeRag ? 'true' : 'false');
-      if (storyCategory) formData.append('storyCategory', storyCategory);
-    } else {
-      formData.append('useRag', includeRag ? 'true' : 'false');
+    formData.append('strictMode', 'true');
+    formData.append('useRag', includeRag ? 'true' : 'false');
+    if (generateType === 'cases' && storyCategory) {
+      formData.append('storyCategory', storyCategory);
     }
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 90000);
 
-    const res = await fetch('http://localhost:3001/api/generate', {
+    const res = await apiFetch('/api/generate', {
       method: 'POST',
       body: formData,
       signal: controller.signal
@@ -204,7 +205,7 @@ export default function MultiFileImporter({
     const queue = selectedFiles;
     if (queue.length === 0) return;
 
-    if (!apiKey) {
+    if (!apiKey && !apiKeyConfigured) {
       onStatusMessage?.({
         text: `Please configure your ${provider.toUpperCase()} API Key in Settings before generating.`,
         type: 'error'
@@ -368,7 +369,17 @@ export default function MultiFileImporter({
         });
       }
     } catch (err: any) {
-      onStatusMessage?.({ text: err?.message || 'Generation failed.', type: 'error' });
+      const errMessage = err?.message || 'Generation failed.';
+      setItemStates(prev => {
+        const next = { ...prev };
+        for (const id of Object.keys(next)) {
+          if (next[id]?.status === 'running') {
+            next[id] = { status: 'error', error: errMessage };
+          }
+        }
+        return next;
+      });
+      onStatusMessage?.({ text: errMessage, type: 'error' });
     } finally {
       setGenerating(false);
       setProgress(null);
@@ -447,9 +458,9 @@ export default function MultiFileImporter({
         <div style={{
           padding: '10px 14px',
           borderRadius: 8,
-          background: '#fdecea',
-          border: '1px solid rgba(192, 57, 43, 0.25)',
-          color: '#c0392b',
+          background: 'var(--error-bg)',
+          border: '1px solid var(--error-border)',
+          color: 'var(--error-text)',
           fontSize: '0.84rem',
           display: 'flex',
           alignItems: 'center',
@@ -511,8 +522,8 @@ export default function MultiFileImporter({
           {/* Options Bar */}
           <div style={{
             padding: '8px 16px',
-            background: '#f8fafc',
-            borderBottom: '1px solid rgba(30, 58, 95, 0.12)',
+            background: 'var(--surface-muted)',
+            borderBottom: '1px solid var(--border-subtle)',
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
@@ -520,9 +531,11 @@ export default function MultiFileImporter({
             gap: 12,
             fontSize: '0.78rem'
           }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#1e3a5f', fontWeight: 500 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--secondary)', fontWeight: 500 }}>
               <ShieldCheck size={15} color="#27ae60" />
-              Strict Document Grounding — generates test cases strictly from each file&apos;s contents.
+              {mode === 'plan'
+                ? 'Strict Document Grounding — generates a unified Test Plan strictly from the selected files\u2019 contents.'
+                : 'Strict Document Grounding — generates test cases strictly from each file\u2019s contents.'}
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
@@ -641,7 +654,7 @@ export default function MultiFileImporter({
                             borderRadius: 8,
                             fontSize: '0.72rem',
                             fontWeight: 700,
-                            background: '#f1f5f9',
+                            background: 'var(--chip-bg)',
                             color: 'var(--secondary)'
                           }}>
                             {item.ext.replace('.', '').toUpperCase() || 'FILE'}
@@ -693,7 +706,7 @@ export default function MultiFileImporter({
                       </tr>
 
                       {isExpanded && (
-                        <tr style={{ borderBottom: '1px solid rgba(30, 58, 95, 0.12)', background: '#f8fafc' }}>
+                        <tr style={{ borderBottom: '1px solid var(--border-subtle)', background: 'var(--surface-muted)' }}>
                           <td colSpan={6} style={{ padding: '10px 16px' }}>
                             <pre style={{
                               margin: 0,
@@ -722,7 +735,7 @@ export default function MultiFileImporter({
           <div style={{
             padding: '12px 16px',
             borderTop: '1px solid var(--border)',
-            background: '#fafbfc',
+            background: 'var(--surface-subtle)',
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
