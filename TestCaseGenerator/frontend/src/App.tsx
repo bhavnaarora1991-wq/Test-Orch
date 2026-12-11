@@ -30,7 +30,9 @@ import {
   X,
   Activity,
   AlertCircle,
-  MinusCircle
+  MinusCircle,
+  LogOut,
+  FolderKanban
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { TestCase } from './types/testCase';
@@ -42,12 +44,129 @@ import BoardUrlImporter from './components/BoardUrlImporter';
 import MultiFileImporter from './components/MultiFileImporter';
 import UploadToTrackerModal from './components/UploadToTrackerModal';
 import ActivityLogsPanel, { ActivityLogItem } from './components/ActivityLogsPanel';
+import LoginScreen from './components/LoginScreen';
 import {
   extractTestDataFields
 } from './utils/testDataExtractor';
 import { apiFetch, sanitizeSpreadsheetCell } from './utils/apiClient';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+const DEFAULT_PROJECTS = [
+  'TeamOrbit',
+  'Customer Portal',
+  'Payments Gateway',
+  'Mobile Banking',
+  'Internal CRM'
+];
+
+/** Format username with initial caps (e.g. "admin" -> "Admin", "bhawna" -> "Bhawna") */
+function formatDisplayName(username: string): string {
+  const cleaned = (username || '').trim();
+  if (!cleaned) return '';
+  return cleaned.replace(/(^|[\s._-])([a-zA-Z])/g, (_, sep, ch) => `${sep}${ch.toUpperCase()}`);
+}
+
+interface ProjectWorkspaceSnapshot {
+  testCases: TestCase[];
+  testPlanContent: string;
+  testPlanTitle: string;
+  executionResults: Record<string, any>;
+  executionDetails: Record<string, TestExecutionDetail>;
+  history: ActivityLogItem[];
+  automationTargetUrl: string;
+  validCredentials: { username: string; password: string };
+  testDataMap: Record<string, Record<string, string>>;
+  fileNamesMap: Record<string, Record<string, string>>;
+}
+
+function getProjectStorageKey(projectName: string): string {
+  return `project_workspace::${projectName.trim().toLowerCase()}`;
+}
+
+function createEmptyWorkspace(): ProjectWorkspaceSnapshot {
+  return {
+    testCases: [],
+    testPlanContent: '',
+    testPlanTitle: '',
+    executionResults: {},
+    executionDetails: {},
+    history: [],
+    automationTargetUrl: '',
+    validCredentials: { username: '', password: '' },
+    testDataMap: {},
+    fileNamesMap: {}
+  };
+}
+
+function loadProjectWorkspace(projectName: string, migrateLegacyIfMissing: boolean): ProjectWorkspaceSnapshot {
+  try {
+    const raw = localStorage.getItem(getProjectStorageKey(projectName));
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        ...createEmptyWorkspace(),
+        ...parsed,
+        validCredentials: parsed.validCredentials || { username: '', password: '' }
+      };
+    }
+  } catch {}
+
+  if (migrateLegacyIfMissing) {
+    let legacyHistory: ActivityLogItem[] = [];
+    let legacyResults: Record<string, any> = {};
+    let legacyDetails: Record<string, TestExecutionDetail> = {};
+    try {
+      legacyHistory = JSON.parse(localStorage.getItem('generation_history') || '[]');
+    } catch {}
+    try {
+      legacyResults = JSON.parse(localStorage.getItem('execution_results') || '{}');
+    } catch {}
+    try {
+      legacyDetails = JSON.parse(localStorage.getItem('playwright_execution_details') || '{}');
+    } catch {}
+    return {
+      ...createEmptyWorkspace(),
+      executionResults: legacyResults,
+      executionDetails: legacyDetails,
+      history: legacyHistory
+    };
+  }
+
+  return createEmptyWorkspace();
+}
+
+function saveProjectWorkspace(projectName: string, data: ProjectWorkspaceSnapshot): void {
+  if (!projectName) return;
+  const key = getProjectStorageKey(projectName);
+  try {
+    localStorage.setItem(key, JSON.stringify(data));
+  } catch {
+    try {
+      const compactDetails: Record<string, TestExecutionDetail> = {};
+      for (const [k, v] of Object.entries(data.executionDetails || {})) {
+        const { script: _omit, ...rest } = v;
+        compactDetails[k] = rest;
+      }
+      localStorage.setItem(key, JSON.stringify({ ...data, executionDetails: compactDetails }));
+    } catch {}
+  }
+}
+
+function getAssignedProjectForUser(username: string, fallbackProject: string): string {
+  const key = username.trim().toLowerCase();
+  if (!key) return fallbackProject;
+  try {
+    const raw = localStorage.getItem('user_project_assignments');
+    if (raw) {
+      const map = JSON.parse(raw);
+      if (map && typeof map[key] === 'string' && map[key].trim()) {
+        return map[key].trim();
+      }
+    }
+  } catch {}
+  return fallbackProject;
+}
+
 /** Extract a Jira issue key from either a plain ID or a full Atlassian URL */
 function extractJiraKey(input: string): string | null {
   const trimmed = input.trim();
@@ -150,6 +269,32 @@ const GEMINI_MODELS = [
 ];
 
 export default function App() {
+  const [loggedInUser, setLoggedInUser] = useState<string>(() => {
+    return (
+      sessionStorage.getItem('app_auth_user') ||
+      localStorage.getItem('app_auth_user') ||
+      ''
+    );
+  });
+
+  // Primary project comes from configured ADO project or defaults to TeamOrbit
+  const initialPrimaryProject = (localStorage.getItem('ado_project') || '').trim() || DEFAULT_PROJECTS[0];
+  const initialIsAdmin = loggedInUser.trim().toLowerCase() === 'admin';
+  const initialSelectedProject = initialIsAdmin
+    ? (localStorage.getItem('selected_project') || '').trim() || initialPrimaryProject
+    : getAssignedProjectForUser(loggedInUser, initialPrimaryProject);
+  const initialWorkspaceRef = React.useRef<ProjectWorkspaceSnapshot | null>(null);
+  if (!initialWorkspaceRef.current) {
+    initialWorkspaceRef.current = loadProjectWorkspace(
+      initialSelectedProject,
+      initialSelectedProject.toLowerCase() === initialPrimaryProject.toLowerCase()
+    );
+  }
+  const initialWorkspace = initialWorkspaceRef.current;
+
+  const [selectedProject, setSelectedProject] = useState<string>(initialSelectedProject);
+  const loadedProjectRef = React.useRef<string>(initialSelectedProject);
+
   const [activeMenu, setActiveMenu] = useState<ActiveMenu>(() => {
     const saved = localStorage.getItem('activeMenu') as ActiveMenu;
     if (saved && ['dashboard', 'plan', 'cases', 'execute', 'bugs', 'knowledge', 'activity', 'settings'].includes(saved)) {
@@ -166,9 +311,9 @@ export default function App() {
   const [instructions, setInstructions] = useState('');
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
-  const [testCases, setTestCases] = useState<TestCase[]>([]);
-  const [testPlanContent, setTestPlanContent] = useState('');
-  const [testPlanTitle, setTestPlanTitle] = useState('');
+  const [testCases, setTestCases] = useState<TestCase[]>(initialWorkspace.testCases);
+  const [testPlanContent, setTestPlanContent] = useState(initialWorkspace.testPlanContent);
+  const [testPlanTitle, setTestPlanTitle] = useState(initialWorkspace.testPlanTitle);
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [message, setMessage] = useState({ text: '', type: '' });
 
@@ -363,31 +508,28 @@ export default function App() {
   }, []);
 
   const [executionResults, setExecutionResults] = useState<Record<string, any>>(
-    JSON.parse(localStorage.getItem('execution_results') || '{}')
+    initialWorkspace.executionResults
   );
-  const [executionDetails, setExecutionDetails] = useState<Record<string, TestExecutionDetail>>(() => {
-    try {
-      return JSON.parse(localStorage.getItem('playwright_execution_details') || '{}');
-    } catch {
-      return {};
-    }
-  });
+  const [executionDetails, setExecutionDetails] = useState<Record<string, TestExecutionDetail>>(
+    initialWorkspace.executionDetails
+  );
 
   const handleSaveExecutionDetail = (tcId: string, detail: TestExecutionDetail) => {
     setExecutionDetails(prev => {
       const next = { ...prev, [tcId]: detail };
-      try {
-        localStorage.setItem('playwright_execution_details', JSON.stringify(next));
-      } catch {
-        // If localStorage is near quota, trim optional large script fields and retry
+      if (loadedProjectRef.current.toLowerCase() === primaryProject.toLowerCase()) {
         try {
-          const compact: Record<string, TestExecutionDetail> = {};
-          for (const [k, v] of Object.entries(next)) {
-            const { script: _omit, ...rest } = v;
-            compact[k] = rest;
-          }
-          localStorage.setItem('playwright_execution_details', JSON.stringify(compact));
-        } catch {}
+          localStorage.setItem('playwright_execution_details', JSON.stringify(next));
+        } catch {
+          try {
+            const compact: Record<string, TestExecutionDetail> = {};
+            for (const [k, v] of Object.entries(next)) {
+              const { script: _omit, ...rest } = v;
+              compact[k] = rest;
+            }
+            localStorage.setItem('playwright_execution_details', JSON.stringify(compact));
+          } catch {}
+        }
       }
       return next;
     });
@@ -395,19 +537,24 @@ export default function App() {
 
   const handleClearExecutionDetails = () => {
     setExecutionDetails({});
-    localStorage.removeItem('playwright_execution_details');
+    if (loadedProjectRef.current.toLowerCase() === primaryProject.toLowerCase()) {
+      localStorage.removeItem('playwright_execution_details');
+    }
   };
 
-  // Shared Test Data, Target URL, and Valid Credentials (blank until entered by user; remembered in current session across Create -> Execute)
-  const [automationTargetUrl, setAutomationTargetUrl] = useState<string>('');
-  const [validCredentials, setValidCredentials] = useState<{ username: string; password: string }>({
-    username: '',
-    password: ''
-  });
+  // Shared Test Data, Target URL, and Valid Credentials (remembered per project workspace)
+  const [automationTargetUrl, setAutomationTargetUrl] = useState<string>(initialWorkspace.automationTargetUrl);
+  const [validCredentials, setValidCredentials] = useState<{ username: string; password: string }>(
+    initialWorkspace.validCredentials
+  );
   const [showValidPassword, setShowValidPassword] = useState(false);
 
-  const [testDataMap, setTestDataMap] = useState<Record<string, Record<string, string>>>({});
-  const [fileNamesMap, setFileNamesMap] = useState<Record<string, Record<string, string>>>({});
+  const [testDataMap, setTestDataMap] = useState<Record<string, Record<string, string>>>(
+    initialWorkspace.testDataMap
+  );
+  const [fileNamesMap, setFileNamesMap] = useState<Record<string, Record<string, string>>>(
+    initialWorkspace.fileNamesMap
+  );
   const [uploadingKey, setUploadingKey] = useState<string | null>(null);
 
   const handleTestDataChange = (tcId: string, fieldKey: string, value: string) => {
@@ -582,14 +729,121 @@ export default function App() {
 
   type HistoryItem = ActivityLogItem;
 
-  const [history, setHistory] = useState<HistoryItem[]>(() => {
-    const saved = localStorage.getItem('generation_history');
-    return saved ? JSON.parse(saved) : [];
-  });
+  const [history, setHistory] = useState<HistoryItem[]>(initialWorkspace.history);
 
+  // Derived project catalog & user display metadata
+  const primaryProject = (adoProject || '').trim() || DEFAULT_PROJECTS[0];
+  const isAdminUser = loggedInUser.trim().toLowerCase() === 'admin';
+  const displayUsername = formatDisplayName(loggedInUser);
+  const availableProjects = React.useMemo(() => {
+    const seen = new Set<string>();
+    const ordered: string[] = [];
+    const addUnique = (name: string) => {
+      const trimmed = (name || '').trim();
+      if (!trimmed) return;
+      const lower = trimmed.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        ordered.push(trimmed);
+      }
+    };
+    addUnique(primaryProject);
+    DEFAULT_PROJECTS.forEach(addUnique);
+    addUnique(selectedProject);
+    return ordered;
+  }, [primaryProject, selectedProject]);
+
+  // Persist current workspace snapshot whenever project-scoped state changes
   React.useEffect(() => {
-    localStorage.setItem('generation_history', JSON.stringify(history));
-  }, [history]);
+    if (!selectedProject || loadedProjectRef.current !== selectedProject) return;
+    const snapshot: ProjectWorkspaceSnapshot = {
+      testCases,
+      testPlanContent,
+      testPlanTitle,
+      executionResults,
+      executionDetails,
+      history,
+      automationTargetUrl,
+      validCredentials,
+      testDataMap,
+      fileNamesMap
+    };
+    saveProjectWorkspace(selectedProject, snapshot);
+    if (selectedProject.toLowerCase() === primaryProject.toLowerCase()) {
+      try {
+        localStorage.setItem('generation_history', JSON.stringify(history));
+        localStorage.setItem('execution_results', JSON.stringify(executionResults));
+      } catch {}
+    }
+  }, [
+    selectedProject,
+    primaryProject,
+    testCases,
+    testPlanContent,
+    testPlanTitle,
+    executionResults,
+    executionDetails,
+    history,
+    automationTargetUrl,
+    validCredentials,
+    testDataMap,
+    fileNamesMap
+  ]);
+
+  const switchProjectWorkspace = (nextProject: string, notify = false) => {
+    const target = (nextProject || '').trim() || primaryProject;
+    if (target === loadedProjectRef.current && target === selectedProject) return;
+
+    // 1. Save outgoing project snapshot synchronously
+    if (loadedProjectRef.current) {
+      saveProjectWorkspace(loadedProjectRef.current, {
+        testCases,
+        testPlanContent,
+        testPlanTitle,
+        executionResults,
+        executionDetails,
+        history,
+        automationTargetUrl,
+        validCredentials,
+        testDataMap,
+        fileNamesMap
+      });
+    }
+
+    // 2. Load incoming project snapshot
+    const nextData = loadProjectWorkspace(
+      target,
+      target.toLowerCase() === primaryProject.toLowerCase()
+    );
+    loadedProjectRef.current = target;
+    setSelectedProject(target);
+    localStorage.setItem('selected_project', target);
+
+    // 3. Hydrate all workspace states across Dashboard, Plans, Cases, Execution, Bugs & Activity Logs
+    setTestCases(nextData.testCases);
+    setTestPlanContent(nextData.testPlanContent);
+    setTestPlanTitle(nextData.testPlanTitle);
+    setExecutionResults(nextData.executionResults);
+    setExecutionDetails(nextData.executionDetails);
+    setHistory(nextData.history);
+    setAutomationTargetUrl(nextData.automationTargetUrl);
+    setValidCredentials(nextData.validCredentials);
+    setTestDataMap(nextData.testDataMap);
+    setFileNamesMap(nextData.fileNamesMap);
+
+    // Clear transient input state and refresh mounted sub-panels
+    setStoryId('');
+    setInstructions('');
+    setUploadedFile(null);
+    setJiraStoryPreview(null);
+    setJiraFetchStatus('idle');
+    setJiraFetchError('');
+    setRefreshKey(k => k + 1);
+
+    if (notify) {
+      setMessage({ text: `Switched workspace to ${target}.`, type: 'info' });
+    }
+  };
 
   // Modal temporary states for Jira
   const [modalJiraUrl, setModalJiraUrl] = useState(jiraUrl);
@@ -1062,8 +1316,10 @@ export default function App() {
       setFileNamesMap({});
       setAutomationTargetUrl('');
       setValidCredentials({ username: '', password: '' });
-      localStorage.removeItem('execution_results');
-      localStorage.removeItem('playwright_execution_details');
+      if (selectedProject.toLowerCase() === primaryProject.toLowerCase()) {
+        localStorage.removeItem('execution_results');
+        localStorage.removeItem('playwright_execution_details');
+      }
       localStorage.removeItem('playwright_test_data');
       localStorage.removeItem('automation_target_url');
       localStorage.removeItem('automation_valid_credentials');
@@ -1090,8 +1346,10 @@ export default function App() {
       setFileNamesMap({});
       setAutomationTargetUrl('');
       setValidCredentials({ username: '', password: '' });
-      localStorage.setItem('execution_results', JSON.stringify(reset));
-      localStorage.removeItem('playwright_execution_details');
+      if (selectedProject.toLowerCase() === primaryProject.toLowerCase()) {
+        localStorage.setItem('execution_results', JSON.stringify(reset));
+        localStorage.removeItem('playwright_execution_details');
+      }
       localStorage.removeItem('playwright_test_data');
       localStorage.removeItem('automation_target_url');
       localStorage.removeItem('automation_valid_credentials');
@@ -1212,6 +1470,41 @@ export default function App() {
     }
   };
 
+  const handleLoginSuccess = (username: string, rememberMe: boolean) => {
+    sessionStorage.setItem('app_auth_user', username);
+    if (rememberMe) {
+      localStorage.setItem('app_auth_user', username);
+    } else {
+      localStorage.removeItem('app_auth_user');
+    }
+    setLoggedInUser(username);
+    setActiveMenu('dashboard');
+    setMessage({ text: '', type: '' });
+
+    const loggingInAsAdmin = username.trim().toLowerCase() === 'admin';
+    const targetProject = loggingInAsAdmin
+      ? (localStorage.getItem('selected_project') || '').trim() || primaryProject
+      : getAssignedProjectForUser(username, primaryProject);
+    switchProjectWorkspace(targetProject, false);
+  };
+
+  const handleLogout = () => {
+    sessionStorage.removeItem('app_auth_user');
+    localStorage.removeItem('app_auth_user');
+    setLoggedInUser('');
+    setMessage({ text: '', type: '' });
+  };
+
+  if (!loggedInUser) {
+    return (
+      <LoginScreen
+        theme={theme}
+        onToggleTheme={() => setTheme(prev => (prev === 'dark' ? 'light' : 'dark'))}
+        onLoginSuccess={handleLoginSuccess}
+      />
+    );
+  }
+
   return (
     <div className="layout">
       <aside className="sidebar">
@@ -1273,6 +1566,21 @@ export default function App() {
           >
             <Settings size={20} /> Settings
           </button>
+          <div className="sidebar-user-row">
+            <div className="sidebar-user-info" title={`Signed in as ${displayUsername}`}>
+              <span className="sidebar-user-avatar">{displayUsername.charAt(0)}</span>
+              <span className="sidebar-user-name">{displayUsername}</span>
+            </div>
+            <button
+              type="button"
+              className="sidebar-logout-btn"
+              onClick={handleLogout}
+              title="Sign Out"
+              aria-label="Sign Out"
+            >
+              <LogOut size={16} />
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -1299,16 +1607,22 @@ export default function App() {
                  : 'Leverage AI to automatically generate comprehensive test scenarios from Jira, ADO, or requirements.'}
               </p>
             </div>
-            <button 
-              type="button"
-              className="btn btn-secondary" 
-              onClick={handleRefresh} 
-              title="Refresh Screen"
-              style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 16px' }}
-            >
-              <RefreshCw size={18} className={refreshing ? 'animate-spin' : ''} />
-              <span>Refresh</span>
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexShrink: 0 }}>
+              <div className="page-project-pill" title={`Active Project: ${selectedProject}`}>
+                <FolderKanban size={15} />
+                <span>{selectedProject}</span>
+              </div>
+              <button 
+                type="button"
+                className="btn btn-secondary" 
+                onClick={handleRefresh} 
+                title="Refresh Screen"
+                style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 16px' }}
+              >
+                <RefreshCw size={18} className={refreshing ? 'animate-spin' : ''} />
+                <span>Refresh</span>
+              </button>
+            </div>
           </div>
         )}
 
@@ -1903,7 +2217,35 @@ export default function App() {
         ) : activeMenu === 'dashboard' ? (
           <div className="dashboard-container">
             <div className="hero-section">
-              <h1>Welcome to <span>AI Powered Test Orchestrator</span></h1>
+              <div className="hero-welcome-left">
+                <h1>Welcome <span>{displayUsername}!</span></h1>
+              </div>
+
+              {isAdminUser ? (
+                <div className="hero-project-control">
+                  <label htmlFor="dashboard-project-select" className="hero-project-label">
+                    <FolderKanban size={16} />
+                    <span>Select Project</span>
+                  </label>
+                  <select
+                    id="dashboard-project-select"
+                    className="hero-project-select"
+                    value={selectedProject}
+                    onChange={(e) => switchProjectWorkspace(e.target.value, true)}
+                  >
+                    {availableProjects.map(proj => (
+                      <option key={proj} value={proj}>
+                        {proj}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <div className="hero-project-readonly" title={`Assigned Project: ${selectedProject}`}>
+                  <FolderKanban size={18} />
+                  <span className="hero-project-name">{selectedProject}</span>
+                </div>
+              )}
             </div>
 
             {/* Test Cases Execution Status Matrix & Chart (Moved Above) */}
@@ -2323,7 +2665,7 @@ export default function App() {
             jiraToken={jiraToken}
             jiraTokenConfigured={vaultStatus.jiraTokenConfigured}
             adoOrgUrl={adoOrgUrl}
-            adoProject={adoProject}
+            adoProject={selectedProject || adoProject}
             adoPat={adoPat}
             adoPatConfigured={vaultStatus.adoPatConfigured}
           />
@@ -2331,7 +2673,7 @@ export default function App() {
           <KnowledgeBasePanel 
             key={`kb-${refreshKey}`}
             adoOrgUrl={adoOrgUrl}
-            adoProject={adoProject}
+            adoProject={selectedProject || adoProject}
             adoPat={adoPat}
           />
         ) : activeMenu === 'activity' ? (
@@ -2340,8 +2682,10 @@ export default function App() {
             logs={history}
             onClearLogs={() => {
               setHistory([]);
-              localStorage.removeItem('generation_history');
-              setMessage({ text: 'Activity logs cleared.', type: 'info' });
+              if (selectedProject.toLowerCase() === primaryProject.toLowerCase()) {
+                localStorage.removeItem('generation_history');
+              }
+              setMessage({ text: `Activity logs cleared for ${selectedProject}.`, type: 'info' });
             }}
           />
         ) : (
@@ -2361,7 +2705,7 @@ export default function App() {
                       key={`board-${activeMenu}-${refreshKey}`}
                       mode={activeMenu === 'plan' ? 'plan' : 'cases'}
                       adoOrgUrl={adoOrgUrl}
-                      adoProject={adoProject}
+                      adoProject={selectedProject || adoProject}
                       adoPat={adoPat}
                       jiraUrl={jiraUrl}
                       jiraUsername={jiraUsername}
@@ -2591,7 +2935,7 @@ export default function App() {
         onUpdateTestCase={handleUpdateTestCase}
         onDeleteTestCase={handleDeleteTestCase}
         adoOrgUrl={adoOrgUrl}
-        adoProject={adoProject}
+        adoProject={selectedProject || adoProject}
         adoPatConfigured={vaultStatus.adoPatConfigured}
         adoPat={adoPat}
         jiraUrl={jiraUrl}
